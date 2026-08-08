@@ -9,6 +9,10 @@ from dcs_ai_pilot import mcp_server
 class FakeSession:
     def __init__(self) -> None:
         self.calls = []
+        self.started = False
+
+    def start(self):
+        self.started = True
 
     def status(self):
         return {"running": True, "armed": False}
@@ -57,6 +61,7 @@ class MCPServerTests(unittest.TestCase):
 
     def test_tool_handlers_control_the_active_session(self) -> None:
         self.assertFalse(mcp_server.get_flight_status()["armed"])
+        self.assertTrue(self.session.started)
         result = mcp_server.set_flight_directive(180, 18000, 325, "turn south")
         self.assertEqual(result["directive"]["heading_deg"], 180)
         self.assertTrue(mcp_server.arm_flight_control("ARM DCS AI PILOT")["armed"])

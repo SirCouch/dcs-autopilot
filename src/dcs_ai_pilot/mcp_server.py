@@ -49,13 +49,17 @@ def _require_session() -> FlightSession:
     with _session_lock:
         if _session is None:
             raise FlightSessionError("the DCS flight session has not started")
-        return _session
+        session = _session
+        # Codex can initialize an MCP server more than once while refreshing its
+        # tool catalog. Defer the exclusive UDP bind until an actual tool call so
+        # discovery cannot race another short-lived initialization.
+        session.start()
+        return session
 
 
 @asynccontextmanager
 async def _lifespan(_server: MCPServer[Any]) -> AsyncIterator[dict[str, FlightSession]]:
     session = FlightSession(config=_runtime_config_from_environment())
-    session.start()
     _replace_session(session)
     try:
         yield {"flight_session": session}
