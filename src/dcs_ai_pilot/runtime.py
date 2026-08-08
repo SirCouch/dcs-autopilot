@@ -6,8 +6,10 @@ import secrets
 import socket
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 
+from .authority import encode_authority_packet
 from .control import FlightController
 from .models import AxisCommand, FlightDirective, Telemetry
 from .planner import Planner, PlannerError
@@ -20,8 +22,10 @@ class RuntimeConfig:
     host: str = "127.0.0.1"
     telemetry_port: int = 34390
     command_port: int = 34391
+    overlay_port: int = 34392
     command_ttl_s: float = 0.25
     telemetry_timeout_s: float = 0.5
+    mission_timeout_s: float = 0.75
     planner_interval_s: float = 5.0
 
 
@@ -110,6 +114,13 @@ class PilotRuntime:
                             latest,
                             armed=False,
                         )
+                        self._publish_overlay(
+                            sender,
+                            latest,
+                            AxisCommand(),
+                            armed=False,
+                            fresh=False,
+                        )
                     if now >= next_status_at:
                         state = (
                             "waiting for occupied-aircraft telemetry"
@@ -129,6 +140,13 @@ class PilotRuntime:
 
                 command = self.controller.update(latest, self.directive, dt=dt)
                 self._send(sender, destination, command, latest, armed=self.armed)
+                self._publish_overlay(
+                    sender,
+                    latest,
+                    command,
+                    armed=self.armed,
+                    fresh=True,
+                )
 
                 if self.planner is not None and future is None and now >= next_plan_at:
                     future = executor.submit(self.planner.plan, latest, self.directive)
@@ -142,6 +160,13 @@ class PilotRuntime:
         finally:
             if latest is not None:
                 self._send(sender, destination, AxisCommand(), latest, armed=False)
+                self._publish_overlay(
+                    sender,
+                    latest,
+                    AxisCommand(),
+                    armed=False,
+                    fresh=False,
+                )
             receiver.close()
             sender.close()
             if future is not None:
@@ -175,3 +200,27 @@ class PilotRuntime:
             f"IAS {telemetry.ias_kts or 0:.0f}->{self.directive.airspeed_kts:.0f} kt  "
             f"axes P {command.pitch:+.2f} R {command.roll:+.2f} T {command.throttle:.2f}"
         )
+
+    def _publish_overlay(
+        self,
+        sender: socket.socket,
+        telemetry: Telemetry,
+        command: AxisCommand,
+        *,
+        armed: bool,
+        fresh: bool,
+    ) -> None:
+        packet = encode_authority_packet(
+            armed=armed,
+            fresh=fresh,
+            telemetry=telemetry,
+            directive=self.directive,
+            command=command,
+            session_id=self.session_id,
+            mission=None,
+            profile=None,
+            disarm_reason=None if armed else "standalone controller is disarmed",
+            error=None,
+        )
+        with suppress(OSError):
+            sender.sendto(packet, (self.config.host, self.config.overlay_port))

@@ -51,6 +51,12 @@ def build_parser() -> argparse.ArgumentParser:
     demo.add_argument("--duration", type=float, default=120.0)
 
     subparsers.add_parser("doctor", help="check local prerequisites without changing anything")
+    overlay = subparsers.add_parser(
+        "overlay",
+        help="show the always-on-top DCS control-authority proof",
+    )
+    overlay.add_argument("--host", default="127.0.0.1")
+    overlay.add_argument("--port", type=int, default=34392)
     return parser
 
 
@@ -132,6 +138,10 @@ def main(argv: list[str] | None = None) -> int:
             return _run(args)
         if args.command == "demo":
             return _demo(args)
+        if args.command == "overlay":
+            from .overlay import main as overlay_main
+
+            return overlay_main(["--host", args.host, "--port", str(args.port)])
         return _doctor()
     except (OSError, PlannerError, SafetyViolation, ValueError) as exc:
         parser.error(str(exc))

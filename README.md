@@ -2,8 +2,9 @@
 
 DCS AI Pilot is a standalone Codex plugin and guarded bridge that lets Codex
 direct an aircraft while deterministic local code flies it in DCS World. The
-first milestone targets stable airborne F-16C cruise: heading, altitude, and
-airspeed capture in an offline practice mission.
+The normal mode targets stable airborne F-16C cruise. A separate guarded
+profile copies the phase sequence and grading targets embedded in
+`context/93rd-F16-LT-PG.miz` for an overhead-pattern landing.
 
 It starts disarmed. Live MCP control requires the user to type the exact
 confirmation phrase `ARM DCS AI PILOT` in every new flight session. The CLI
@@ -13,17 +14,20 @@ them.
 ## Design
 
 ```text
-operator objective --> Codex --> five MCP tools --> bounded flight directive
+operator objective --> Codex --> seven MCP tools --> bounded flight/profile command
                                                      |
-DCS --telemetry--> persistent deterministic controller (20 Hz) --> safety gate
- ^                                                               |
- +--------------------- localhost UDP <-- expiring axis command --+
+DCS --telemetry + trainer state--> deterministic controller (20 Hz) --> safety gate
+ ^                                                                        |
+ +-------------------------- localhost UDP <-- expiring command -----------+
+                                      |
+                                      +--> topmost DCS-ACK proof overlay
 ```
 
 Codex never receives a raw-axis or cockpit-command tool. It can inspect flight
 status; choose a true heading, MSL altitude, and indicated airspeed inside fixed
 bounds; hold the current flight state; arm; or disarm. Python turns those
-targets into pitch, roll, rudder, and throttle. An optional OpenAI Responses API
+targets into pitch, roll, rudder, and throttle. The landing profile can also
+request gear-down and wheel-brake states. An optional OpenAI Responses API
 planner remains available for standalone CLI use.
 
 This split is intentional: an API request can take seconds, while stable flight
@@ -36,13 +40,18 @@ control needs a predictable update every simulation frame.
 - Offline point-mass simulator for safe controller development
 - Bundled Codex plugin with status, directive, hold, arm, and disarm tools
 - Persistent MCP flight session that keeps the 20 Hz loop alive between calls
+- F16LT v0.3.0 runway/phase synchronization for the 93rd landing trainer
+- Mission-only overhead-break, downwind, final-turn, final, flare, and rollout executor
+- DCS-originated command acknowledgement and an always-on-top authority overlay
 - Optional OpenAI high-level planner for standalone CLI use
 - Localhost-only DCS `Export.lua` bridge at 20 Hz
 - Shadow mode, target bounds, envelope overrides, command TTL, and Ctrl+C disarm
 - Idempotent installer that preserves and backs up an existing `Export.lua`
 
-Not implemented yet: startup, taxi, takeoff, approach, landing, route databases,
-terrain avoidance, vision, cockpit switch operation, or formation flight.
+Not implemented yet: startup, taxi, takeoff, general-purpose approaches, route
+databases, terrain avoidance, vision, or formation flight. The landing executor
+is deliberately limited to the supplied F16LT v0.3.0 trainer; it is not a
+general DCS autoland.
 Weapons, targeting, countermeasures, and multiplayer automation are explicitly
 out of scope.
 
@@ -56,15 +65,20 @@ can control stable airborne F-16 cruise through these tools:
 | `get_flight_status` | Read telemetry, targets, axes, connection, and safety state |
 | `set_flight_directive` | Set bounded heading, altitude, and airspeed targets |
 | `hold_current_flight` | Capture the current heading, altitude, and airspeed |
+| `prepare_93rd_landing_profile` | Prepare the trainer's current runway and overhead sequence without arming |
+| `cancel_landing_profile` | Disarm and return to the normal conservative controller |
 | `arm_flight_control` | Apply axes only after explicit user confirmation and envelope checks |
 | `disarm_flight_control` | Immediately stop applying axes and latch disarmed |
 
 The MCP process owns the sockets and runs the controller continuously; Codex
-does not need to issue a tool call every frame. Arming is allowed only with
-fresh F-16 telemetry at or above 1,000 m AGL and 160 kt, within 35 degrees of
-level bank and between -15 and +20 degrees pitch. A stale feed, aircraft change,
-DCS time reset, or controller/socket fault latches the session disarmed. It
-will not re-arm itself.
+does not need to issue a tool call every frame. Normal arming is allowed only
+with fresh F-16 telemetry at or above 1,000 m AGL and 160 kt, within 35 degrees
+of level bank and between -15 and +20 degrees pitch. The prepared trainer
+profile instead requires its exact initial gate: 1,000-2,500 ft AGL, at least
+300 KCAS, and nearly wings-level. Its expanded bank/low-altitude envelope
+exists only while the authoritative trainer state is fresh. A stale feed,
+aircraft change, DCS time reset, envelope excursion, or controller/socket fault
+latches the session disarmed. It will not re-arm itself.
 
 Start DCS in a safe, already-airborne single-player F-16 mission, then ask
 Codex: `Show me the current DCS flight status.` Review the status before setting
@@ -96,9 +110,10 @@ contract with:
 
 ```powershell
 texlua dcs/verify_export.lua dcs/DCSAIPilotExport.lua
+texlua dcs/verify_mission_hook.lua dcs/DCSAIPilotMissionHook.lua
 ```
 
-Verify that a real MCP client can start the stdio server, discover all five
+Verify that a real MCP client can start the stdio server, discover all seven
 tools, and call the status tool:
 
 ```powershell
@@ -120,8 +135,9 @@ uv run python scripts/install_export.py
 ```
 
 The installer detects DCS profiles below `%USERPROFILE%\Saved Games`, appends a
-managed loader to `Scripts\Export.lua`, and copies the bridge to
-`Scripts\DCSAIPilot\DCSAIPilotExport.lua`. It does not replace other Tacview,
+managed loader to `Scripts\Export.lua`, copies the bridge to
+`Scripts\DCSAIPilot\DCSAIPilotExport.lua`, and installs the trainer-state hook
+as `Scripts\Hooks\DCSAIPilotMissionHook.lua`. It does not replace other Tacview,
 SRS, DCS-BIOS, or overlay callbacks. Any changed `Export.lua` is backed up first.
 
 To target one profile or uninstall only this project's files:
@@ -131,7 +147,25 @@ uv run python scripts/install_export.py --variant DCS
 uv run python scripts/install_export.py --uninstall
 ```
 
-## 3. Enable the Codex MCP tools
+Restart DCS after installing or updating either Lua file.
+
+## 3. Run the control-authority overlay
+
+Start the topmost overlay before or after DCS:
+
+```powershell
+uv run dcs-ai-pilot overlay
+```
+
+The display is green only for **CODEX CONTROL • DCS ACK**: the DCS Lua bridge
+has applied a still-valid command from the same random controller session. It
+is amber while Python is armed but has no matching DCS acknowledgement, red
+while disarmed, and gray after a 1.2-second heartbeat timeout. The window shows
+the trainer phase, live/target flight state, applied axes, session suffix, and
+DCS command sequence. Drag it with the left mouse button; press `Esc` or
+right-click to close it.
+
+## 4. Enable the Codex MCP tools
 
 For a local checkout, register the already-built virtual-environment launcher
 directly with Codex. This gives the desktop app, CLI, and IDE extension the same
@@ -158,7 +192,33 @@ but do not install the plugin and direct MCP registration simultaneously: each
 would launch a server competing for telemetry port `34390`. The MCP session and
 standalone CLI likewise cannot run at the same time.
 
-## 4. Prove telemetry in shadow mode
+## 5. Prepare the 93rd landing trainer
+
+The `.miz` contains a grader, not a recorded successful control track. The
+mission-only executor therefore copies the grader's own phase transitions and
+reference gates:
+
+| Phase | Copied movement target |
+|---|---|
+| Initial | Runway heading, 1,500 ft AGL, 300+ KCAS through a five-second arm dwell |
+| Break | Overhead turn above 40° bank, decelerating toward 220 KCAS |
+| Downwind | Reciprocal heading, 1.2 nm spacing, 1,500 ft AGL, 200 KCAS, gear down |
+| Perch/final turn | Turn at the 45° bearing; capture 800 ft AGL, 45° bank, and about 11° AoA abeam |
+| Final | Centerline, 2.5° glidepath, stable speed, flare below 50 ft AGL |
+| Touchdown/rollout | Aim about 1,000 ft past threshold, aerobrake near 11°, lower the nose near 100 kt, then brake below 95 kt |
+
+Load `93rd-F16-LT-PG.miz`, occupy an airborne F-16 slot, and let the trainer
+select its initial runway. Ask Codex to show status, then prepare the 93rd
+landing profile. Preparation remains disarmed and reports the exact runway,
+trainer phase, runway-relative geometry, and prospective targets. Arm only
+after verifying the overlay, axis signs, weather, fuel/loadout, and an
+unobstructed single-player pattern.
+
+The normal controller retains its calibrated 15-degree bank limit. The landing
+profile's wider bank and below-1,000-m envelope cannot activate without fresh
+F16LT v0.3.0 state and never re-arms after a fault.
+
+## 6. Prove telemetry in shadow mode
 
 Start a simple single-player mission already airborne, in clear weather, above
 10,000 ft and near 300 kt. Then run:
@@ -175,7 +235,7 @@ recover manually. Some modules or bindings can reverse an exported axis. If the
 shadow/live response is reversed, stop immediately and adjust the documented
 sign constants near the top of `dcs/DCSAIPilotExport.lua`.
 
-## 5. Arm deterministic flight
+## 7. Arm deterministic flight
 
 Only after shadow telemetry looks correct:
 
@@ -187,7 +247,7 @@ Press `Ctrl+C` to send a disarm packet and exit. Independently, each live comman
 expires after 0.25 simulation seconds. If Python stalls, disconnects, or stops
 receiving fresh telemetry, the Lua bridge stops applying axes.
 
-## 6. Let the OpenAI planner direct the flight
+## 8. Let the OpenAI planner direct the flight
 
 Install the optional SDK and set an API key in the process environment:
 
@@ -212,10 +272,11 @@ default model is configurable with `--model` or `OPENAI_MODEL`.
 
 | Direction | UDP endpoint | Payload |
 |---|---:|---|
-| DCS to Python | `127.0.0.1:34390` | Versioned JSON ownship telemetry |
-| Python to DCS | `127.0.0.1:34391` | Compact versioned axis command with session, sequence, arm bit, and DCS-time expiry |
+| DCS to Python | `127.0.0.1:34390` | Versioned JSON ownship/ack telemetry plus F16LT mission state |
+| Python to DCS | `127.0.0.1:34391` | Expiring axes, gear/brake intent, session, sequence, and arm bit |
+| Python to overlay | `127.0.0.1:34392` | DCS-acknowledged authority heartbeat |
 
-Both sockets are hard-bound to loopback. The bridge exports only ownship flight
+Every socket is hard-bound to loopback. The bridge exports only ownship flight
 state and ignores malformed, stale, expired, or out-of-order commands.
 
 ## Known risks and limitations
@@ -226,6 +287,8 @@ state and ignores malformed, stale, expired, or out-of-order commands.
   single-player practice.
 - The envelope guard is not a terrain-avoidance or collision-avoidance system.
 - The offline simulator validates control logic, not real F-16 dynamics.
+- The 93rd profile reproduces the mission's gates, but its first live landing
+  after any DCS/module update still requires supervised shadow calibration.
 - An OpenAI model can propose a poor target. Hard bounds reduce that risk but do
   not make unattended operation safe.
 

@@ -1,6 +1,6 @@
 """Local, guarded AI flight control for DCS World."""
 
-from .models import AxisCommand, FlightDirective, Telemetry, Vec3
+from .models import AxisCommand, ControlAck, FlightDirective, Telemetry, Vec3
 
-__all__ = ["AxisCommand", "FlightDirective", "Telemetry", "Vec3"]
-__version__ = "0.2.0"
+__all__ = ["AxisCommand", "ControlAck", "FlightDirective", "Telemetry", "Vec3"]
+__version__ = "0.3.0"

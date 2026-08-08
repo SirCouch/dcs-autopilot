@@ -1,4 +1,4 @@
--- DCSAIPilotExport v1
+-- DCSAIPilotExport v2
 -- Ownship telemetry and guarded localhost-only axis-command bridge.
 
 DCSAIPilotExport = DCSAIPilotExport or {}
@@ -16,6 +16,9 @@ Bridge.period_s = 0.05
 Bridge.pitchCommandSign = 1.0 -- Change only if a module maps command 2001 in reverse.
 Bridge.rollCommandSign = 1.0
 Bridge.rudderCommandSign = 1.0
+Bridge.gearToggleCommand = rawget(_G, "iCommandPlaneGear") or 68
+Bridge.wheelBrakeOnCommand = rawget(_G, "iCommandPlaneWheelBrakeOn") or 74
+Bridge.wheelBrakeOffCommand = rawget(_G, "iCommandPlaneWheelBrakeOff") or 75
 Bridge.sequence = 0
 Bridge.lastSend_t = -1000
 Bridge.lastHeartbeat_t = -1000
@@ -25,6 +28,10 @@ Bridge.command = nil
 Bridge.lastSession = nil
 Bridge.lastCommandSequence = -1
 Bridge.wasApplying = false
+Bridge.lastApplied = nil
+Bridge.lastGearDesired = nil
+Bridge.gearToggleIssued = false
+Bridge.wheelBrakeApplied = false
 
 local socketOk, socketModule = pcall(require, "socket")
 
@@ -81,6 +88,30 @@ local function vectorJson(value)
     )
 end
 
+local function controlAckJson()
+    local applied = Bridge.lastApplied
+    if not applied then
+        return '{"active":false,"session":null,"sequence":null}'
+    end
+    local gearJson = "null"
+    if applied.gear == 0 then
+        gearJson = "false"
+    elseif applied.gear == 1 then
+        gearJson = "true"
+    end
+    return table.concat({
+        '{"active":', Bridge.wasApplying and "true" or "false",
+        ',"session":', jsonString(applied.session),
+        ',"sequence":', tostring(applied.sequence),
+        ',"pitch":', jsonNumber(applied.pitch),
+        ',"roll":', jsonNumber(applied.roll),
+        ',"rudder":', jsonNumber(applied.rudder),
+        ',"throttle":', jsonNumber(applied.throttle),
+        ',"gear_down":', gearJson,
+        ',"wheel_brake":', applied.wheelBrake and "true" or "false", '}'
+    })
+end
+
 local function ensureSockets()
     if not socketOk or not socketModule or type(socketModule.udp) ~= "function" then
         return false
@@ -133,10 +164,11 @@ local function heartbeat(modelTime)
     end
     Bridge.lastHeartbeat_t = modelTime
     sendPacket(string.format(
-        '{"source":"DCSAIPilot","kind":"telemetry","version":1,'
-            .. '"sequence":%d,"model_time":%s,"aircraft":null}',
+        '{"source":"DCSAIPilot","kind":"telemetry","version":2,'
+            .. '"sequence":%d,"model_time":%s,"aircraft":null,"control_ack":%s}',
         Bridge.sequence,
-        jsonNumber(modelTime)
+        jsonNumber(modelTime),
+        controlAckJson()
     ))
 end
 
@@ -158,6 +190,7 @@ local function collectAndSend()
     end
     local velocity = callValue(LoGetVectorVelocity)
     local angularVelocity = callValue(LoGetAngularVelocity)
+    local acceleration = callValue(LoGetAccelerationUnits)
     local ias = callValue(LoGetIndicatedAirSpeed)
     local tas = callValue(LoGetTrueAirSpeed)
     local verticalSpeed = callValue(LoGetVerticalVelocity)
@@ -168,9 +201,18 @@ local function collectAndSend()
     local aoa = type(aoaDegrees) == "number" and math.rad(aoaDegrees) or nil
     local mach = callValue(LoGetMachNumber)
     local agl = callValue(LoGetAltitudeAboveGroundLevel)
+    local gearNose = callValue(function()
+        return LoGetAircraftDrawArgumentValue(0)
+    end)
+    local gearRight = callValue(function()
+        return LoGetAircraftDrawArgumentValue(3)
+    end)
+    local gearLeft = callValue(function()
+        return LoGetAircraftDrawArgumentValue(5)
+    end)
 
     sendPacket(table.concat({
-        '{"source":"DCSAIPilot","kind":"telemetry","version":1',
+        '{"source":"DCSAIPilot","kind":"telemetry","version":2',
         ',"sequence":', tostring(Bridge.sequence),
         ',"model_time":', jsonNumber(modelTime),
         ',"aircraft":', jsonString(selfData.Name),
@@ -180,21 +222,26 @@ local function collectAndSend()
         ',"bank":', jsonNumber(selfData.Bank), '}',
         ',"velocity_mps":', vectorJson(velocity),
         ',"angular_velocity_rps":', vectorJson(angularVelocity),
+        ',"acceleration_g":', vectorJson(acceleration),
         ',"ias_mps":', jsonNumber(ias),
         ',"tas_mps":', jsonNumber(tas),
         ',"vertical_speed_mps":', jsonNumber(verticalSpeed),
         ',"aoa_rad":', jsonNumber(aoa),
         ',"mach":', jsonNumber(mach),
-        ',"agl_m":', jsonNumber(agl), '}',
+        ',"agl_m":', jsonNumber(agl),
+        ',"gear":{"nose":', jsonNumber(gearNose),
+        ',"right":', jsonNumber(gearRight),
+        ',"left":', jsonNumber(gearLeft), '}',
+        ',"control_ack":', controlAckJson(), '}',
     }))
 end
 
 local numberPattern = "([%+%-]?[%d%.eE]+)"
 local function parseCommand(packet)
-    local pattern = "^DCSAI/1|([0-9a-f]+)|(%d+)|" .. numberPattern
+    local pattern = "^DCSAI/2|([0-9a-f]+)|(%d+)|" .. numberPattern
         .. "|([01])|" .. numberPattern .. "|" .. numberPattern
-        .. "|" .. numberPattern .. "|" .. numberPattern .. "$"
-    local session, sequence, expires, armed, pitch, roll, rudder, throttle =
+        .. "|" .. numberPattern .. "|" .. numberPattern .. "|([%-]?%d+)|([01])$"
+    local session, sequence, expires, armed, pitch, roll, rudder, throttle, gear, wheelBrake =
         string.match(packet, pattern)
     if not session then
         return nil
@@ -208,12 +255,17 @@ local function parseCommand(packet)
         roll = tonumber(roll),
         rudder = tonumber(rudder),
         throttle = tonumber(throttle),
+        gear = tonumber(gear),
+        wheelBrake = wheelBrake == "1",
     }
-    for _, key in ipairs({"sequence", "expires", "pitch", "roll", "rudder", "throttle"}) do
+    for _, key in ipairs({"sequence", "expires", "pitch", "roll", "rudder", "throttle", "gear"}) do
         local value = command[key]
         if type(value) ~= "number" or value ~= value then
             return nil
         end
+    end
+    if command.gear ~= -1 and command.gear ~= 0 and command.gear ~= 1 then
+        return nil
     end
     return command
 end
@@ -244,7 +296,68 @@ local function releaseAxes()
         pcall(LoSetCommand, 2001, 0.0)
         pcall(LoSetCommand, 2002, 0.0)
         pcall(LoSetCommand, 2003, 0.0)
+        if Bridge.wheelBrakeApplied then
+            pcall(LoSetCommand, Bridge.wheelBrakeOffCommand)
+            Bridge.wheelBrakeApplied = false
+        end
     end
+end
+
+local function gearPosition()
+    if type(LoGetAircraftDrawArgumentValue) ~= "function" then
+        return nil
+    end
+    local nose = callValue(function() return LoGetAircraftDrawArgumentValue(0) end)
+    local right = callValue(function() return LoGetAircraftDrawArgumentValue(3) end)
+    local left = callValue(function() return LoGetAircraftDrawArgumentValue(5) end)
+    if type(nose) ~= "number" or type(right) ~= "number" or type(left) ~= "number" then
+        return nil
+    end
+    if math.abs(nose) >= 0.95 and math.abs(right) >= 0.95 and math.abs(left) >= 0.95 then
+        return 1
+    end
+    if math.abs(nose) <= 0.05 and math.abs(right) <= 0.05 and math.abs(left) <= 0.05 then
+        return 0
+    end
+    return -1
+end
+
+local function applyGear(command)
+    if command.gear == -1 then
+        Bridge.lastGearDesired = nil
+        Bridge.gearToggleIssued = false
+        return true
+    end
+    if command.gear ~= Bridge.lastGearDesired then
+        Bridge.lastGearDesired = command.gear
+        Bridge.gearToggleIssued = false
+    end
+    local position = gearPosition()
+    if position == command.gear or position == -1 then
+        return true
+    end
+    if not Bridge.gearToggleIssued then
+        local ok = pcall(LoSetCommand, Bridge.gearToggleCommand)
+        if ok then
+            Bridge.gearToggleIssued = true
+        end
+        return ok
+    end
+    return true
+end
+
+local function applyWheelBrake(command)
+    if command.wheelBrake == Bridge.wheelBrakeApplied then
+        return true
+    end
+    local ok = pcall(
+        LoSetCommand,
+        command.wheelBrake and Bridge.wheelBrakeOnCommand or Bridge.wheelBrakeOffCommand
+    )
+    if ok then
+        Bridge.wheelBrakeApplied = command.wheelBrake
+    end
+    return ok
 end
 
 local function applyCommand()
@@ -253,12 +366,17 @@ local function applyCommand()
     local command = Bridge.command
     local active = command and command.armed and command.expires >= modelTime
     if active and type(LoSetCommand) == "function" then
-        pcall(LoSetCommand, 2001, clamp(command.pitch, -1, 1) * Bridge.pitchCommandSign)
-        pcall(LoSetCommand, 2002, clamp(command.roll, -1, 1) * Bridge.rollCommandSign)
-        pcall(LoSetCommand, 2003, clamp(command.rudder, -1, 1) * Bridge.rudderCommandSign)
+        local pitchOk = pcall(LoSetCommand, 2001, clamp(command.pitch, -1, 1) * Bridge.pitchCommandSign)
+        local rollOk = pcall(LoSetCommand, 2002, clamp(command.roll, -1, 1) * Bridge.rollCommandSign)
+        local rudderOk = pcall(LoSetCommand, 2003, clamp(command.rudder, -1, 1) * Bridge.rudderCommandSign)
         -- DCS's exported thrust axis is inverted: +1 idle, -1 full power.
-        pcall(LoSetCommand, 2004, 1.0 - 2.0 * clamp(command.throttle, 0, 1))
-        Bridge.wasApplying = true
+        local throttleOk = pcall(LoSetCommand, 2004, 1.0 - 2.0 * clamp(command.throttle, 0, 1))
+        local gearOk = applyGear(command)
+        local brakeOk = applyWheelBrake(command)
+        Bridge.wasApplying = pitchOk and rollOk and rudderOk and throttleOk and gearOk and brakeOk
+        if Bridge.wasApplying then
+            Bridge.lastApplied = command
+        end
     elseif Bridge.wasApplying then
         releaseAxes()
         Bridge.wasApplying = false

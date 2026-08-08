@@ -12,7 +12,7 @@ class ProtocolTests(unittest.TestCase):
         packet = {
             "source": "DCSAIPilot",
             "kind": "telemetry",
-            "version": 1,
+            "version": 2,
             "sequence": 42,
             "model_time": 12.5,
             "aircraft": "F-16C_50",
@@ -26,11 +26,26 @@ class ProtocolTests(unittest.TestCase):
             "aoa_rad": 0.05,
             "mach": 0.45,
             "agl_m": 2900,
+            "acceleration_g": {"x": 0, "y": 1, "z": 0},
+            "gear": {"nose": 1, "right": 1, "left": 1},
+            "control_ack": {
+                "active": True,
+                "session": "0a1b",
+                "sequence": 9,
+                "pitch": 0.1,
+                "roll": -0.2,
+                "rudder": 0,
+                "throttle": 0.7,
+                "gear_down": True,
+                "wheel_brake": False,
+            },
         }
         telemetry = parse_telemetry(json.dumps(packet).encode())
         self.assertTrue(telemetry.controllable)
         self.assertEqual(telemetry.aircraft, "F-16C_50")
         self.assertAlmostEqual(telemetry.altitude_ft, 9842.52, places=1)
+        self.assertTrue(telemetry.gear_down)
+        self.assertTrue(telemetry.control_ack.active)
 
     def test_heartbeat_is_valid_but_not_controllable(self) -> None:
         telemetry = parse_telemetry(
@@ -70,7 +85,14 @@ class ProtocolTests(unittest.TestCase):
 
     def test_command_encoding_is_bounded_and_versioned(self) -> None:
         packet = encode_command(
-            AxisCommand(pitch=2, roll=-2, rudder=0.25, throttle=1.5),
+            AxisCommand(
+                pitch=2,
+                roll=-2,
+                rudder=0.25,
+                throttle=1.5,
+                gear_down=True,
+                wheel_brake=True,
+            ),
             session_id="0a1b",
             sequence=7,
             expires_model_time=12.75,
@@ -78,7 +100,7 @@ class ProtocolTests(unittest.TestCase):
         ).decode()
         self.assertEqual(
             packet,
-            "DCSAI/1|0a1b|7|12.750000|1|1.000000|-1.000000|0.250000|1.000000",
+            "DCSAI/2|0a1b|7|12.750000|1|1.000000|-1.000000|0.250000|1.000000|1|1",
         )
 
 

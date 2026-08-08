@@ -36,6 +36,7 @@ class ControllerConfig:
     pitch_slew_per_s: float = 0.9
     roll_slew_per_s: float = 0.45
     throttle_slew_per_s: float = 0.35
+    bank_pitch_feedforward: float = 0.0
 
 
 class FlightController:
@@ -57,6 +58,7 @@ class FlightController:
         directive: FlightDirective,
         *,
         dt: float,
+        max_bank_deg: float | None = None,
     ) -> AxisCommand:
         if not telemetry.controllable:
             raise ValueError("complete occupied-aircraft telemetry is required")
@@ -71,15 +73,14 @@ class FlightController:
         assert telemetry.vertical_speed_mps is not None
 
         heading_error = wrap_radians(math.radians(directive.heading_deg) - telemetry.heading_rad)
+        bank_limit = self.config.max_bank_deg if max_bank_deg is None else max_bank_deg
         desired_bank = clamp(
             heading_error * 0.8,
-            -math.radians(self.config.max_bank_deg),
-            math.radians(self.config.max_bank_deg),
+            -math.radians(bank_limit),
+            math.radians(bank_limit),
         )
         roll_rate = (
-            telemetry.angular_velocity_rps.x
-            if telemetry.angular_velocity_rps is not None
-            else 0.0
+            telemetry.angular_velocity_rps.x if telemetry.angular_velocity_rps is not None else 0.0
         )
         roll = clamp(
             (desired_bank - telemetry.bank_rad) * self.config.roll_gain
@@ -95,13 +96,15 @@ class FlightController:
             self.config.max_climb_mps,
         )
         speed_for_path = max(50.0, telemetry.tas_mps or telemetry.ias_mps)
-        desired_path_angle = math.asin(
-            clamp(desired_vertical_speed / speed_for_path, -0.25, 0.25)
-        )
+        desired_path_angle = math.asin(clamp(desired_vertical_speed / speed_for_path, -0.25, 0.25))
         vertical_speed_error = desired_vertical_speed - telemetry.vertical_speed_mps
+        bank_feedforward = self.config.bank_pitch_feedforward * (
+            1.0 / max(math.cos(abs(telemetry.bank_rad)), 0.35) - 1.0
+        )
         pitch = clamp(
             vertical_speed_error * self.config.vertical_speed_gain
-            + (desired_path_angle - telemetry.pitch_rad) * self.config.pitch_gain,
+            + (desired_path_angle - telemetry.pitch_rad) * self.config.pitch_gain
+            + bank_feedforward,
             -1.0,
             1.0,
         )

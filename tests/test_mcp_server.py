@@ -31,6 +31,14 @@ class FakeSession:
         self.calls.append(("hold",))
         return {"held": True}
 
+    def prepare_landing_profile(self, traffic_side):
+        self.calls.append(("prepare_landing", traffic_side))
+        return {"landing_profile": {"prepared": True, "traffic_side": traffic_side}}
+
+    def cancel_landing_profile(self, reason):
+        self.calls.append(("cancel_landing", reason))
+        return {"landing_profile": None, "armed": False}
+
     def arm(self, confirmation):
         self.calls.append(("arm", confirmation))
         return {"armed": True}
@@ -57,6 +65,8 @@ class MCPServerTests(unittest.TestCase):
                 "get_flight_status",
                 "set_flight_directive",
                 "hold_current_flight",
+                "prepare_93rd_landing_profile",
+                "cancel_landing_profile",
                 "arm_flight_control",
                 "disarm_flight_control",
             },
@@ -74,6 +84,10 @@ class MCPServerTests(unittest.TestCase):
         )
         result = mcp_server.set_flight_directive(180, 18000, 325, "turn south")
         self.assertEqual(result["directive"]["heading_deg"], 180)
+        prepared = mcp_server.prepare_93rd_landing_profile("left")
+        self.assertTrue(prepared["landing_profile"]["prepared"])
+        cancelled = mcp_server.cancel_landing_profile("test cancel")
+        self.assertIsNone(cancelled["landing_profile"])
         self.assertTrue(mcp_server.arm_flight_control("ARM DCS AI PILOT")["armed"])
         self.assertFalse(mcp_server.disarm_flight_control("test complete")["armed"])
         self.assertEqual(self.session.calls[-1], ("disarm", "test complete"))

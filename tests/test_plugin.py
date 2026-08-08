@@ -13,7 +13,7 @@ class PluginContractTests(unittest.TestCase):
         mcp = json.loads((ROOT / ".mcp.json").read_text())
         self.assertEqual(manifest["name"], "dcs-ai-pilot")
         self.assertEqual(manifest["mcpServers"], "./.mcp.json")
-        self.assertEqual(manifest["version"], "0.2.0")
+        self.assertEqual(manifest["version"], "0.3.0")
         flight = mcp["mcpServers"]["flight"]
         self.assertEqual(flight["command"], "uv")
         self.assertIn("dcs-ai-pilot-mcp", flight["args"])

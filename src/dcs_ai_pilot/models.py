@@ -48,6 +48,21 @@ class Vec3:
 
 
 @dataclass(frozen=True, slots=True)
+class ControlAck:
+    """The most recent command DCS itself reports applying."""
+
+    active: bool
+    session: str | None
+    sequence: int | None
+    pitch: float = 0.0
+    roll: float = 0.0
+    rudder: float = 0.0
+    throttle: float = 0.0
+    gear_down: bool | None = None
+    wheel_brake: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Telemetry:
     sequence: int
     model_time: float
@@ -64,6 +79,11 @@ class Telemetry:
     aoa_rad: float | None = None
     mach: float | None = None
     agl_m: float | None = None
+    acceleration_g: Vec3 | None = None
+    gear_nose: float | None = None
+    gear_right: float | None = None
+    gear_left: float | None = None
+    control_ack: ControlAck | None = None
 
     @property
     def occupied(self) -> bool:
@@ -95,6 +115,19 @@ class Telemetry:
     def ias_kts(self) -> float | None:
         return None if self.ias_mps is None else self.ias_mps * MPS_TO_KNOTS
 
+    @property
+    def ground_speed_kts(self) -> float | None:
+        if self.velocity_mps is None:
+            return None
+        return math.hypot(self.velocity_mps.x, self.velocity_mps.z) * MPS_TO_KNOTS
+
+    @property
+    def gear_down(self) -> bool | None:
+        legs = (self.gear_nose, self.gear_right, self.gear_left)
+        if any(value is None for value in legs):
+            return None
+        return all(abs(float(value)) >= 0.95 for value in legs)
+
     def planner_payload(self) -> dict[str, Any]:
         return {
             "aircraft": self.aircraft,
@@ -110,14 +143,12 @@ class Telemetry:
                 if self.vertical_speed_mps is None
                 else self.vertical_speed_mps * METERS_TO_FEET * 60.0
             ),
-            "pitch_deg": _rounded(
-                None if self.pitch_rad is None else math.degrees(self.pitch_rad)
-            ),
-            "bank_deg": _rounded(
-                None if self.bank_rad is None else math.degrees(self.bank_rad)
-            ),
+            "pitch_deg": _rounded(None if self.pitch_rad is None else math.degrees(self.pitch_rad)),
+            "bank_deg": _rounded(None if self.bank_rad is None else math.degrees(self.bank_rad)),
             "aoa_deg": _rounded(None if self.aoa_rad is None else math.degrees(self.aoa_rad)),
             "mach": _rounded(self.mach, 3),
+            "ground_speed_kts": _rounded(self.ground_speed_kts),
+            "gear_down": self.gear_down,
         }
 
 
@@ -163,6 +194,8 @@ class AxisCommand:
     roll: float = 0.0
     rudder: float = 0.0
     throttle: float = 0.0
+    gear_down: bool | None = None
+    wheel_brake: bool = False
 
     def bounded(self) -> AxisCommand:
         values = (self.pitch, self.roll, self.rudder, self.throttle)
@@ -173,4 +206,6 @@ class AxisCommand:
             roll=clamp(self.roll, -1.0, 1.0),
             rudder=clamp(self.rudder, -1.0, 1.0),
             throttle=clamp(self.throttle, 0.0, 1.0),
+            gear_down=self.gear_down,
+            wheel_brake=bool(self.wheel_brake),
         )

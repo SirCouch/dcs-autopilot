@@ -27,6 +27,7 @@ class InstallerTests(unittest.TestCase):
             self.assertIn(existing.rstrip(), first)
             self.assertEqual(first.count(BEGIN_MARKER), 1)
             self.assertTrue((scripts / "DCSAIPilot" / "DCSAIPilotExport.lua").is_file())
+            self.assertTrue((scripts / "Hooks" / "DCSAIPilotMissionHook.lua").is_file())
 
             install_variant(variant, exporter_source=EXPORTER_SOURCE)
             second = export_lua.read_bytes()
@@ -37,6 +38,7 @@ class InstallerTests(unittest.TestCase):
             self.assertIn(b"-- existing callback", export_lua.read_bytes())
             self.assertNotIn(BEGIN_MARKER, export_lua.read_bytes())
             self.assertFalse((scripts / "DCSAIPilot" / "DCSAIPilotExport.lua").exists())
+            self.assertFalse((scripts / "Hooks" / "DCSAIPilotMissionHook.lua").exists())
 
     def test_dry_run_does_not_create_files(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

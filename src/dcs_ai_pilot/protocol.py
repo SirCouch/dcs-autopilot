@@ -7,10 +7,11 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-from .models import AxisCommand, Telemetry, Vec3
+from .models import AxisCommand, ControlAck, Telemetry, Vec3
 
 SOURCE = "DCSAIPilot"
-VERSION = 1
+VERSION = 2
+SUPPORTED_TELEMETRY_VERSIONS = {1, VERSION}
 
 
 class PacketError(ValueError):
@@ -41,6 +42,41 @@ def _optional_vec(value: Any, name: str) -> Vec3 | None:
         raise PacketError(str(exc)) from exc
 
 
+def _control_ack(value: Any) -> ControlAck | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise PacketError("control_ack must be an object or null")
+    active = value.get("active")
+    if not isinstance(active, bool):
+        raise PacketError("control_ack.active must be boolean")
+    session = value.get("session")
+    if session is not None and not isinstance(session, str):
+        raise PacketError("control_ack.session must be a string or null")
+    sequence = value.get("sequence")
+    if sequence is not None and (
+        isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0
+    ):
+        raise PacketError("control_ack.sequence must be a non-negative integer or null")
+    gear_down = value.get("gear_down")
+    if gear_down is not None and not isinstance(gear_down, bool):
+        raise PacketError("control_ack.gear_down must be boolean or null")
+    wheel_brake = value.get("wheel_brake", False)
+    if not isinstance(wheel_brake, bool):
+        raise PacketError("control_ack.wheel_brake must be boolean")
+    return ControlAck(
+        active=active,
+        session=session,
+        sequence=sequence,
+        pitch=float(_optional_number(value.get("pitch", 0.0), "control_ack.pitch")),
+        roll=float(_optional_number(value.get("roll", 0.0), "control_ack.roll")),
+        rudder=float(_optional_number(value.get("rudder", 0.0), "control_ack.rudder")),
+        throttle=float(_optional_number(value.get("throttle", 0.0), "control_ack.throttle")),
+        gear_down=gear_down,
+        wheel_brake=wheel_brake,
+    )
+
+
 def parse_telemetry(datagram: bytes) -> Telemetry:
     try:
         payload = json.loads(datagram.decode("utf-8"), parse_constant=_reject_json_constant)
@@ -50,7 +86,7 @@ def parse_telemetry(datagram: bytes) -> Telemetry:
         raise PacketError("telemetry packet must be a JSON object")
     if payload.get("source") != SOURCE or payload.get("kind") != "telemetry":
         raise PacketError("unexpected telemetry source or kind")
-    if payload.get("version") != VERSION:
+    if payload.get("version") not in SUPPORTED_TELEMETRY_VERSIONS:
         raise PacketError(f"unsupported telemetry version: {payload.get('version')!r}")
 
     sequence = payload.get("sequence")
@@ -88,6 +124,17 @@ def parse_telemetry(datagram: bytes) -> Telemetry:
         aoa_rad=_optional_number(payload.get("aoa_rad"), "aoa_rad"),
         mach=_optional_number(payload.get("mach"), "mach"),
         agl_m=_optional_number(payload.get("agl_m"), "agl_m"),
+        acceleration_g=_optional_vec(payload.get("acceleration_g"), "acceleration_g"),
+        gear_nose=_optional_number((payload.get("gear") or {}).get("nose"), "gear.nose")
+        if isinstance(payload.get("gear"), Mapping)
+        else None,
+        gear_right=_optional_number((payload.get("gear") or {}).get("right"), "gear.right")
+        if isinstance(payload.get("gear"), Mapping)
+        else None,
+        gear_left=_optional_number((payload.get("gear") or {}).get("left"), "gear.left")
+        if isinstance(payload.get("gear"), Mapping)
+        else None,
+        control_ack=_control_ack(payload.get("control_ack")),
     )
 
 
@@ -108,8 +155,10 @@ def encode_command(
     if not math.isfinite(expires_model_time):
         raise ValueError("expires_model_time must be finite")
     bounded = command.bounded()
+    gear_code = -1 if bounded.gear_down is None else int(bounded.gear_down)
     return (
         f"DCSAI/{VERSION}|{session_id}|{sequence}|{expires_model_time:.6f}|"
         f"{1 if armed else 0}|{bounded.pitch:.6f}|{bounded.roll:.6f}|"
-        f"{bounded.rudder:.6f}|{bounded.throttle:.6f}"
+        f"{bounded.rudder:.6f}|{bounded.throttle:.6f}|{gear_code}|"
+        f"{1 if bounded.wheel_brake else 0}"
     ).encode("ascii")

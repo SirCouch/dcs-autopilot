@@ -34,6 +34,8 @@ async def probe() -> None:
             "get_flight_status",
             "set_flight_directive",
             "hold_current_flight",
+            "prepare_93rd_landing_profile",
+            "cancel_landing_profile",
             "arm_flight_control",
             "disarm_flight_control",
         }

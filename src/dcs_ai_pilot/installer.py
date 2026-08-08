@@ -12,6 +12,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EXPORTER_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotExport.lua"
+MISSION_HOOK_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotMissionHook.lua"
 BEGIN_MARKER = b"-- DCS AI Pilot BEGIN (managed by install_export.py)"
 END_MARKER = b"-- DCS AI Pilot END"
 MANAGED_PATTERN = re.compile(
@@ -113,14 +114,19 @@ def install_variant(
     variant: Path,
     *,
     exporter_source: Path = EXPORTER_SOURCE,
+    mission_hook_source: Path = MISSION_HOOK_SOURCE,
     dry_run: bool = False,
 ) -> list[str]:
     source = exporter_source.read_bytes()
-    if b"DCSAIPilotExport v1" not in source:
+    hook_source = mission_hook_source.read_bytes()
+    if b"DCSAIPilotExport v2" not in source:
         raise RuntimeError(f"unrecognized exporter source: {exporter_source}")
+    if b"DCSAIPilotMissionHook v1" not in hook_source:
+        raise RuntimeError(f"unrecognized mission hook source: {mission_hook_source}")
     scripts = variant / "Scripts"
     export_lua = scripts / "Export.lua"
     destination = scripts / "DCSAIPilot" / "DCSAIPilotExport.lua"
+    hook_destination = scripts / "Hooks" / "DCSAIPilotMissionHook.lua"
     original = export_lua.read_bytes() if export_lua.exists() else b""
     updated = install_export_bytes(original)
     messages: list[str] = []
@@ -140,12 +146,28 @@ def install_variant(
         if dry_run:
             messages.append(f"would copy exporter to {destination}")
         else:
-            if destination.exists() and b"DCSAIPilotExport v1" not in (current or b""):
+            if destination.exists() and b"DCSAIPilotExport v2" not in (current or b""):
                 messages.append(f"backed up existing exporter to {_backup(destination).name}")
             _atomic_write(destination, source)
             messages.append(f"copied exporter to {destination}")
     else:
         messages.append(f"exporter already current at {destination}")
+
+    current_hook = hook_destination.read_bytes() if hook_destination.exists() else None
+    if current_hook != hook_source:
+        if dry_run:
+            messages.append(f"would copy mission hook to {hook_destination}")
+        else:
+            if hook_destination.exists() and b"DCSAIPilotMissionHook v1" not in (
+                current_hook or b""
+            ):
+                messages.append(
+                    f"backed up existing mission hook to {_backup(hook_destination).name}"
+                )
+            _atomic_write(hook_destination, hook_source)
+            messages.append(f"copied mission hook to {hook_destination}")
+    else:
+        messages.append(f"mission hook already current at {hook_destination}")
     return messages
 
 
@@ -153,6 +175,7 @@ def uninstall_variant(variant: Path, *, dry_run: bool = False) -> list[str]:
     scripts = variant / "Scripts"
     export_lua = scripts / "Export.lua"
     destination = scripts / "DCSAIPilot" / "DCSAIPilotExport.lua"
+    hook_destination = scripts / "Hooks" / "DCSAIPilotMissionHook.lua"
     messages: list[str] = []
     if export_lua.exists():
         original = export_lua.read_bytes()
@@ -168,7 +191,7 @@ def uninstall_variant(variant: Path, *, dry_run: bool = False) -> list[str]:
             messages.append(f"no managed loader in {export_lua}")
     if destination.exists():
         content = destination.read_bytes()
-        if b"DCSAIPilotExport v1" not in content:
+        if b"DCSAIPilotExport v2" not in content:
             messages.append(f"left unrecognized exporter untouched: {destination}")
         elif dry_run:
             messages.append(f"would remove {destination}")
@@ -177,6 +200,15 @@ def uninstall_variant(variant: Path, *, dry_run: bool = False) -> list[str]:
             messages.append(f"removed {destination}")
             with suppress(OSError):
                 destination.parent.rmdir()
+    if hook_destination.exists():
+        content = hook_destination.read_bytes()
+        if b"DCSAIPilotMissionHook v1" not in content:
+            messages.append(f"left unrecognized mission hook untouched: {hook_destination}")
+        elif dry_run:
+            messages.append(f"would remove {hook_destination}")
+        else:
+            hook_destination.unlink()
+            messages.append(f"removed {hook_destination}")
     return messages
 
 

@@ -21,8 +21,14 @@ class TargetLimits:
 
 
 class SafetyGate:
-    def __init__(self, limits: TargetLimits | None = None) -> None:
+    def __init__(
+        self,
+        limits: TargetLimits | None = None,
+        *,
+        landing_mode: bool = False,
+    ) -> None:
         self.limits = limits or TargetLimits()
+        self.landing_mode = landing_mode
 
     def validate_directive(self, directive: FlightDirective) -> FlightDirective:
         result = directive.normalized()
@@ -46,7 +52,8 @@ class SafetyGate:
         pitch = telemetry.pitch_rad
         ias_kts = None if telemetry.ias_mps is None else telemetry.ias_mps * MPS_TO_KNOTS
 
-        if bank is not None and abs(math.degrees(bank)) > 55.0:
+        maximum_bank = 75.0 if self.landing_mode else 55.0
+        if bank is not None and abs(math.degrees(bank)) > maximum_bank:
             guarded = replace(
                 guarded,
                 roll=-math.copysign(max(0.75, abs(guarded.roll)), bank),
@@ -56,18 +63,24 @@ class SafetyGate:
         if pitch is not None and math.degrees(pitch) > 25.0:
             guarded = replace(guarded, pitch=min(-0.35, guarded.pitch))
 
-        if ias_kts is not None and ias_kts < 140.0:
+        low_speed_floor = 110.0 if self.landing_mode else 140.0
+        low_speed_guard_active = not self.landing_mode or (
+            telemetry.agl_m is not None and telemetry.agl_m > 15.0
+        )
+        if ias_kts is not None and ias_kts < low_speed_floor and low_speed_guard_active:
             guarded = replace(guarded, throttle=1.0, roll=clamp(guarded.roll, -0.3, 0.3))
             if pitch is not None and math.degrees(pitch) > 8.0:
                 guarded = replace(guarded, pitch=min(guarded.pitch, -0.15))
         elif ias_kts is not None and ias_kts > 650.0:
             guarded = replace(guarded, throttle=0.0, pitch=max(guarded.pitch, 0.1))
 
+        low_altitude_descent_limit = -10.0 if self.landing_mode else -2.0
+        low_altitude_gate_m = 100.0 if self.landing_mode else 300.0
         if (
             telemetry.agl_m is not None
-            and telemetry.agl_m < 300.0
+            and telemetry.agl_m < low_altitude_gate_m
             and telemetry.vertical_speed_mps is not None
-            and telemetry.vertical_speed_mps < -2.0
+            and telemetry.vertical_speed_mps < low_altitude_descent_limit
         ):
             guarded = replace(
                 guarded,

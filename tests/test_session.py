@@ -25,6 +25,10 @@ def telemetry_packet(
     *,
     aircraft: str = "F-16C_50",
     bank_rad: float = 0.01,
+    agl_m: float = 4000.0,
+    ias_mps: float = 154.0,
+    position: tuple[float, float, float] = (1.0, 4572.0, 2.0),
+    control_ack: dict | None = None,
 ) -> bytes:
     return json.dumps(
         {
@@ -34,16 +38,17 @@ def telemetry_packet(
             "sequence": sequence,
             "model_time": model_time,
             "aircraft": aircraft,
-            "position_m": {"x": 1, "y": 4572, "z": 2},
-            "velocity_mps": {"x": 0, "y": 0, "z": 154},
+            "position_m": {"x": position[0], "y": position[1], "z": position[2]},
+            "velocity_mps": {"x": ias_mps, "y": 0, "z": 0},
             "angular_velocity_rps": {"x": 0, "y": 0, "z": 0},
             "attitude_rad": {"heading": 1.0, "pitch": 0.02, "bank": bank_rad},
-            "ias_mps": 154,
-            "tas_mps": 160,
+            "ias_mps": ias_mps,
+            "tas_mps": ias_mps,
             "vertical_speed_mps": 0,
             "aoa_rad": 0.05,
             "mach": 0.47,
-            "agl_m": 4000,
+            "agl_m": agl_m,
+            "control_ack": control_ack,
         },
         separators=(",", ":"),
     ).encode()
@@ -122,10 +127,10 @@ class FlightSessionTests(unittest.TestCase):
         for sequence in range(2, 7):
             self.send(sequence, 1.0 + (sequence - 1) * 0.05)
             wait_until(
-                lambda sequence=sequence: self.session.status()["telemetry"][
-                    "model_time_s"
-                ]
-                >= 1.0 + (sequence - 1) * 0.05
+                lambda sequence=sequence: (
+                    self.session.status()["telemetry"]["model_time_s"]
+                    >= 1.0 + (sequence - 1) * 0.05
+                )
             )
 
         armed = self.session.arm(ARM_CONFIRMATION)
@@ -172,6 +177,78 @@ class FlightSessionTests(unittest.TestCase):
         status = self.session.status()
         self.assertIn("flight envelope exceeded", status["last_disarm_reason"])
         self.assertIn("bank angle", status["last_disarm_reason"])
+
+    def test_landing_profile_uses_trainer_state_and_dcs_ack_proof(self) -> None:
+        mission = (
+            b"F16LTM1|active=1|version=0.3.0|player=Test|unit_type=F-16C_50|"
+            b"phase=ARMING|runway_airbase=Test|runway_name=01|runway_heading=0|"
+            b"runway_width=45|runway_length=3200|runway_threshold_x=0|"
+            b"runway_threshold_z=0|runway_threshold_elevation=10|sequence=1"
+        )
+        self.telemetry_sender.sendto(mission, ("127.0.0.1", self.telemetry_port))
+        self.telemetry_sender.sendto(
+            telemetry_packet(
+                1,
+                1.0,
+                agl_m=457.2,
+                ias_mps=170.0,
+                position=(-1000.0, 467.2, 0.0),
+            ),
+            ("127.0.0.1", self.telemetry_port),
+        )
+        wait_until(
+            lambda: (
+                self.session.status()["telemetry_fresh"]
+                and self.session.status()["mission_state_fresh"]
+            )
+        )
+        prepared = self.session.prepare_landing_profile("left")
+        self.assertTrue(prepared["landing_profile"]["prepared"])
+        self.assertEqual(prepared["mission"]["phase"], "ARMING")
+        self.session.arm(ARM_CONFIRMATION)
+        self.telemetry_sender.sendto(
+            telemetry_packet(
+                2,
+                1.05,
+                agl_m=457.2,
+                ias_mps=170.0,
+                position=(-990.0, 467.2, 0.0),
+            ),
+            ("127.0.0.1", self.telemetry_port),
+        )
+        command = self.receive_armed_packet()
+        command_sequence = int(command.split("|")[2])
+        session_id = command.split("|")[1]
+        ack = {
+            "active": True,
+            "session": session_id,
+            "sequence": command_sequence,
+            "pitch": float(command.split("|")[5]),
+            "roll": float(command.split("|")[6]),
+            "rudder": float(command.split("|")[7]),
+            "throttle": float(command.split("|")[8]),
+            "gear_down": None,
+            "wheel_brake": False,
+        }
+        packet = json.loads(
+            telemetry_packet(
+                3,
+                1.10,
+                agl_m=457.2,
+                ias_mps=170.0,
+                position=(-980.0, 467.2, 0.0),
+                control_ack=ack,
+            )
+        )
+        packet["version"] = 2
+        self.telemetry_sender.sendto(
+            json.dumps(packet).encode(),
+            ("127.0.0.1", self.telemetry_port),
+        )
+        wait_until(lambda: self.session.status()["dcs_control_acknowledged"])
+        status = self.session.status()
+        self.assertTrue(status["control_active"])
+        self.assertTrue(status["control_proof"]["session_matches"])
 
 
 if __name__ == "__main__":

@@ -20,8 +20,9 @@ INSTRUCTIONS = (
     "get_flight_status before changing state. Never arm unless the user explicitly asks "
     f"to arm and personally provides the exact phrase '{ARM_CONFIRMATION}'. After arming, "
     "check status after each maneuver and disarm on stale telemetry, errors, or unsafe state. "
-    "Use only flight directives; weapons, targeting, countermeasures, and multiplayer automation "
-    "are out of scope."
+    "Use only flight directives or the guarded 93rd landing profile; weapons, targeting, "
+    "countermeasures, and multiplayer automation are out of scope. The authority overlay is "
+    "truthful only when dcs_control_acknowledged is true."
 )
 
 _session_lock = RLock()
@@ -32,8 +33,10 @@ def _runtime_config_from_environment() -> RuntimeConfig:
     return RuntimeConfig(
         telemetry_port=int(os.environ.get("DCS_AI_PILOT_TELEMETRY_PORT", "34390")),
         command_port=int(os.environ.get("DCS_AI_PILOT_COMMAND_PORT", "34391")),
+        overlay_port=int(os.environ.get("DCS_AI_PILOT_OVERLAY_PORT", "34392")),
         command_ttl_s=float(os.environ.get("DCS_AI_PILOT_COMMAND_TTL_S", "0.25")),
         telemetry_timeout_s=float(os.environ.get("DCS_AI_PILOT_TELEMETRY_TIMEOUT_S", "0.5")),
+        mission_timeout_s=float(os.environ.get("DCS_AI_PILOT_MISSION_TIMEOUT_S", "0.75")),
     )
 
 
@@ -73,7 +76,7 @@ server = MCPServer(
     title="DCS AI Pilot",
     description="Read DCS flight state and command the guarded F-16 flight controller.",
     instructions=INSTRUCTIONS,
-    version="0.2.0",
+    version="0.3.0",
     lifespan=_lifespan,
 )
 
@@ -146,6 +149,42 @@ def hold_current_flight() -> dict[str, Any]:
 
 
 @server.tool(
+    title="Prepare 93rd F-16 landing profile",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+def prepare_93rd_landing_profile(traffic_side: str = "left") -> dict[str, Any]:
+    """Prepare, but do not arm, the copied 93rd F16LT overhead pattern.
+
+    Requires fresh telemetry plus the mission's authoritative F16LT v0.3.0
+    runway/phase feed. ``traffic_side`` must be ``left`` or ``right``.
+    """
+
+    return _require_session().prepare_landing_profile(traffic_side)
+
+
+@server.tool(
+    title="Cancel DCS landing profile",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+def cancel_landing_profile(
+    reason: str = "Codex cancelled the landing profile",
+) -> dict[str, Any]:
+    """Disarm immediately and return to the normal conservative controller."""
+
+    return _require_session().cancel_landing_profile(reason)
+
+
+@server.tool(
     title="Arm DCS flight control",
     annotations=ToolAnnotations(
         readOnlyHint=False,
@@ -159,7 +198,8 @@ def arm_flight_control(confirmation: str) -> dict[str, Any]:
 
     Call only when the user personally supplied the exact phrase
     'ARM DCS AI PILOT' in the current conversation. The server also requires
-    fresh, stable, high-altitude F-16 telemetry.
+    fresh, stable F-16 telemetry. The normal profile requires high altitude;
+    the prepared 93rd profile uses its trainer-specific initial gate.
     """
 
     return _require_session().arm(confirmation)
