@@ -1,0 +1,22 @@
+{
+  "name": "dcs-ai-pilot",
+  "version": "0.2.0",
+  "description": "Let Codex read DCS telemetry and fly a guarded virtual F-16.",
+  "author": {
+    "name": "Zachary Kemp"
+  },
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "DCS AI Pilot",
+    "shortDescription": "Let Codex fly a guarded DCS F-16.",
+    "longDescription": "Adds local tools for Codex to read DCS telemetry, choose flight directives, and explicitly arm or disarm a deterministic F-16 controller.",
+    "developerName": "Zachary Kemp",
+    "category": "Productivity",
+    "capabilities": ["Interactive", "Write"],
+    "defaultPrompt": [
+      "Show me the current DCS flight status.",
+      "Hold the current heading, altitude, and airspeed.",
+      "Disarm the DCS flight controller."
+    ]
+  }
+}

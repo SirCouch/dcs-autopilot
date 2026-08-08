@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from dcs_ai_pilot.installer import (
     BEGIN_MARKER,

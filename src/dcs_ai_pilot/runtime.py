@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
 import secrets
 import socket
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 
 from .control import FlightController
 from .models import AxisCommand, FlightDirective, Telemetry
@@ -71,7 +71,7 @@ class PilotRuntime:
                 now = time.monotonic()
                 try:
                     datagram, _address = receiver.recvfrom(16_384)
-                except socket.timeout:
+                except TimeoutError:
                     datagram = None
 
                 if datagram is not None:
@@ -97,7 +97,10 @@ class PilotRuntime:
                         print(f"Planner warning: {exc}; retaining previous directive")
                     future = None
 
-                fresh = latest is not None and now - latest_received_at <= self.config.telemetry_timeout_s
+                fresh = (
+                    latest is not None
+                    and now - latest_received_at <= self.config.telemetry_timeout_s
+                )
                 if not fresh or latest is None or not latest.controllable:
                     if latest is not None:
                         self._send(
@@ -108,7 +111,11 @@ class PilotRuntime:
                             armed=False,
                         )
                     if now >= next_status_at:
-                        state = "waiting for occupied-aircraft telemetry" if latest is None else "control inhibited"
+                        state = (
+                            "waiting for occupied-aircraft telemetry"
+                            if latest is None
+                            else "control inhibited"
+                        )
                         print(f"{mode}: {state}")
                         next_status_at = now + 1.0
                     continue

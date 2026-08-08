@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 import math
+from dataclasses import dataclass, replace
 
-from .models import AxisCommand, FlightDirective, MPS_TO_KNOTS, Telemetry, clamp
+from .models import MPS_TO_KNOTS, AxisCommand, FlightDirective, Telemetry, clamp
 
 
 class SafetyViolation(ValueError):

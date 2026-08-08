@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 from .control import FlightController
 from .models import AxisCommand, FlightDirective, Telemetry, Vec3, clamp, wrap_radians

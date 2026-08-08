@@ -1,0 +1,179 @@
+"""Codex MCP tools for directly piloting the guarded DCS flight session."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from threading import RLock
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
+
+from .models import FlightDirective
+from .runtime import RuntimeConfig
+from .session import ARM_CONFIRMATION, FlightSession, FlightSessionError
+
+INSTRUCTIONS = (
+    "Controls only a virtual F-16 in an offline DCS practice mission. Always call "
+    "get_flight_status before changing state. Never arm unless the user explicitly asks "
+    f"to arm and personally provides the exact phrase '{ARM_CONFIRMATION}'. After arming, "
+    "check status after each maneuver and disarm on stale telemetry, errors, or unsafe state. "
+    "Use only flight directives; weapons, targeting, countermeasures, and multiplayer automation "
+    "are out of scope."
+)
+
+_session_lock = RLock()
+_session: FlightSession | None = None
+
+
+def _runtime_config_from_environment() -> RuntimeConfig:
+    return RuntimeConfig(
+        telemetry_port=int(os.environ.get("DCS_AI_PILOT_TELEMETRY_PORT", "34390")),
+        command_port=int(os.environ.get("DCS_AI_PILOT_COMMAND_PORT", "34391")),
+        command_ttl_s=float(os.environ.get("DCS_AI_PILOT_COMMAND_TTL_S", "0.25")),
+        telemetry_timeout_s=float(os.environ.get("DCS_AI_PILOT_TELEMETRY_TIMEOUT_S", "0.5")),
+    )
+
+
+def _replace_session(session: FlightSession | None) -> None:
+    """Set the active session; isolated for lifecycle management and focused tests."""
+
+    global _session
+    with _session_lock:
+        _session = session
+
+
+def _require_session() -> FlightSession:
+    with _session_lock:
+        if _session is None:
+            raise FlightSessionError("the DCS flight session has not started")
+        return _session
+
+
+@asynccontextmanager
+async def _lifespan(_server: MCPServer[Any]) -> AsyncIterator[dict[str, FlightSession]]:
+    session = FlightSession(config=_runtime_config_from_environment())
+    session.start()
+    _replace_session(session)
+    try:
+        yield {"flight_session": session}
+    finally:
+        session.stop()
+        _replace_session(None)
+
+
+server = MCPServer(
+    name="dcs-ai-pilot",
+    title="DCS AI Pilot",
+    description="Read DCS flight state and command the guarded F-16 flight controller.",
+    instructions=INSTRUCTIONS,
+    version="0.2.0",
+    lifespan=_lifespan,
+)
+
+
+@server.tool(
+    title="Get DCS flight status",
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+def get_flight_status() -> dict[str, Any]:
+    """Read live telemetry, arm state, current targets, axes, and safety diagnostics."""
+
+    return _require_session().status()
+
+
+@server.tool(
+    title="Set DCS flight directive",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+def set_flight_directive(
+    heading_deg: float,
+    altitude_ft: float,
+    airspeed_kts: float,
+    rationale: str = "Codex-selected flight maneuver",
+) -> dict[str, Any]:
+    """Set bounded heading, MSL altitude, and indicated-airspeed targets.
+
+    This changes the target but does not arm control. Call get_flight_status
+    first and keep maneuvers conservative.
+    """
+
+    return _require_session().set_directive(
+        FlightDirective(
+            heading_deg=heading_deg,
+            altitude_ft=altitude_ft,
+            airspeed_kts=airspeed_kts,
+            rationale=rationale,
+            source="codex",
+        )
+    )
+
+
+@server.tool(
+    title="Hold current DCS flight state",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+def hold_current_flight() -> dict[str, Any]:
+    """Capture current heading, altitude, and airspeed as the new directive."""
+
+    return _require_session().hold_current_flight()
+
+
+@server.tool(
+    title="Arm DCS flight control",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+def arm_flight_control(confirmation: str) -> dict[str, Any]:
+    """Begin applying flight axes after explicit user authorization.
+
+    Call only when the user personally supplied the exact phrase
+    'ARM DCS AI PILOT' in the current conversation. The server also requires
+    fresh, stable, high-altitude F-16 telemetry.
+    """
+
+    return _require_session().arm(confirmation)
+
+
+@server.tool(
+    title="Disarm DCS flight control",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+def disarm_flight_control(reason: str = "Codex requested disarm") -> dict[str, Any]:
+    """Immediately stop applying flight axes; safe to call repeatedly."""
+
+    return _require_session().disarm(reason)
+
+
+def main() -> None:
+    server.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

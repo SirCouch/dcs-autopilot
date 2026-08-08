@@ -6,14 +6,14 @@ The model chooses bounded flight targets. This controller alone produces the
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 from .models import (
-    AxisCommand,
-    FlightDirective,
     METERS_TO_FEET,
     MPS_TO_KNOTS,
+    AxisCommand,
+    FlightDirective,
     Telemetry,
     clamp,
     wrap_radians,

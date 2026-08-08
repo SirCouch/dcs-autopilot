@@ -16,9 +16,13 @@ from .simulator import simulate
 
 
 def _targets(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--heading", type=float, default=90.0, help="target true heading in degrees")
+    parser.add_argument(
+        "--heading", type=float, default=90.0, help="target true heading in degrees"
+    )
     parser.add_argument("--altitude-ft", type=float, default=15_000.0, help="target MSL altitude")
-    parser.add_argument("--airspeed-kts", type=float, default=300.0, help="target indicated airspeed")
+    parser.add_argument(
+        "--airspeed-kts", type=float, default=300.0, help="target indicated airspeed"
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

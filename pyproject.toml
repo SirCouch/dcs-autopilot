@@ -4,17 +4,20 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dcs-ai-pilot"
-version = "0.1.0"
-description = "Guarded OpenAI-directed flight control for DCS World"
+version = "0.2.0"
+description = "Guarded Codex-directed flight control for DCS World"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "mcp>=2.0.0",
+]
 
 [project.optional-dependencies]
 openai = ["openai>=2.0.0"]
 
 [project.scripts]
 dcs-ai-pilot = "dcs_ai_pilot.cli:main"
+dcs-ai-pilot-mcp = "dcs_ai_pilot.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dcs_ai_pilot"]

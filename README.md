@@ -1,31 +1,30 @@
 # DCS AI Pilot
 
-DCS AI Pilot is a standalone, guarded bridge that lets an OpenAI model act as
-the flight manager while deterministic local code flies the aircraft in DCS
-World. The first milestone targets stable airborne F-16C cruise: heading,
-altitude, and airspeed capture in an offline practice mission.
+DCS AI Pilot is a standalone Codex plugin and guarded bridge that lets Codex
+direct an aircraft while deterministic local code flies it in DCS World. The
+first milestone targets stable airborne F-16C cruise: heading, altitude, and
+airspeed capture in an offline practice mission.
 
-It starts in **shadow mode**. In shadow mode it reads telemetry and computes
-controls, but the Lua bridge refuses to apply them. Live control requires an
-explicit `--arm` every time.
+It starts disarmed. Live MCP control requires the user to type the exact
+confirmation phrase `ARM DCS AI PILOT` in every new flight session. The CLI
+also offers a separate shadow mode that computes controls without applying
+them.
 
 ## Design
 
 ```text
-operator objective       OpenAI planner (slow, optional)
-        |                         |
-        +----------------> bounded flight directive
-                                  |
-DCS --telemetry--> deterministic controller (20 Hz) --> safety gate
- ^                                                        |
- +-------------- localhost UDP <-- expiring axis command -+
+operator objective --> Codex --> five MCP tools --> bounded flight directive
+                                                     |
+DCS --telemetry--> persistent deterministic controller (20 Hz) --> safety gate
+ ^                                                               |
+ +--------------------- localhost UDP <-- expiring axis command --+
 ```
 
-The model never receives a raw-axis or cockpit-command tool. It can only choose
-a true heading, MSL altitude, and indicated airspeed inside fixed bounds. Python
-turns those targets into pitch, roll, rudder, and throttle. The OpenAI planner
-uses a forced, strict function call through the Responses API, following the
-[official function-calling pattern](https://developers.openai.com/api/docs/guides/function-calling).
+Codex never receives a raw-axis or cockpit-command tool. It can inspect flight
+status; choose a true heading, MSL altitude, and indicated airspeed inside fixed
+bounds; hold the current flight state; arm; or disarm. Python turns those
+targets into pitch, roll, rudder, and throttle. An optional OpenAI Responses API
+planner remains available for standalone CLI use.
 
 This split is intentional: an API request can take seconds, while stable flight
 control needs a predictable update every simulation frame.
@@ -35,7 +34,9 @@ control needs a predictable update every simulation frame.
 - Airborne F-16C-first control, with aircraft-neutral telemetry and protocol
 - Heading, altitude, and airspeed capture
 - Offline point-mass simulator for safe controller development
-- Optional OpenAI high-level planner with a plain-language flight objective
+- Bundled Codex plugin with status, directive, hold, arm, and disarm tools
+- Persistent MCP flight session that keeps the 20 Hz loop alive between calls
+- Optional OpenAI high-level planner for standalone CLI use
 - Localhost-only DCS `Export.lua` bridge at 20 Hz
 - Shadow mode, target bounds, envelope overrides, command TTL, and Ctrl+C disarm
 - Idempotent installer that preserves and backs up an existing `Export.lua`
@@ -44,6 +45,31 @@ Not implemented yet: startup, taxi, takeoff, approach, landing, route databases,
 terrain avoidance, vision, cockpit switch operation, or formation flight.
 Weapons, targeting, countermeasures, and multiplayer automation are explicitly
 out of scope.
+
+## Can Codex actually fly it?
+
+Yes—after the DCS export bridge and plugin are installed, a new Codex thread
+can control stable airborne F-16 cruise through these tools:
+
+| Tool | Effect |
+|---|---|
+| `get_flight_status` | Read telemetry, targets, axes, connection, and safety state |
+| `set_flight_directive` | Set bounded heading, altitude, and airspeed targets |
+| `hold_current_flight` | Capture the current heading, altitude, and airspeed |
+| `arm_flight_control` | Apply axes only after explicit user confirmation and envelope checks |
+| `disarm_flight_control` | Immediately stop applying axes and latch disarmed |
+
+The MCP process owns the sockets and runs the controller continuously; Codex
+does not need to issue a tool call every frame. Arming is allowed only with
+fresh F-16 telemetry at or above 1,000 m AGL and 160 kt, within 35 degrees of
+level bank and between -15 and +20 degrees pitch. A stale feed, aircraft change,
+DCS time reset, or controller/socket fault latches the session disarmed. It
+will not re-arm itself.
+
+Start DCS in a safe, already-airborne single-player F-16 mission, then ask
+Codex: `Show me the current DCS flight status.` Review the status before setting
+a directive. Codex must not arm until you personally send the exact phrase
+`ARM DCS AI PILOT`.
 
 ## 1. Run without DCS
 
@@ -72,6 +98,13 @@ contract with:
 texlua dcs/verify_export.lua dcs/DCSAIPilotExport.lua
 ```
 
+Verify that a real MCP client can start the stdio server, discover all five
+tools, and call the status tool:
+
+```powershell
+uv run python scripts/probe_mcp.py
+```
+
 ## 2. Install the DCS bridge
 
 Close DCS first. Preview the exact profiles and files that would change:
@@ -98,7 +131,20 @@ uv run python scripts/install_export.py --variant DCS
 uv run python scripts/install_export.py --uninstall
 ```
 
-## 3. Prove telemetry in shadow mode
+## 3. Enable the Codex plugin
+
+This repository contains a complete `.codex-plugin/plugin.json` and `.mcp.json`.
+After registering it in a personal Codex marketplace, install it with:
+
+```powershell
+codex plugin add dcs-ai-pilot@personal
+```
+
+Open a new Codex thread so the newly installed MCP server is loaded, then ask
+for the current DCS flight status. The MCP session and the standalone CLI both
+bind telemetry port `34390`, so run only one of them at a time.
+
+## 4. Prove telemetry in shadow mode
 
 Start a simple single-player mission already airborne, in clear weather, above
 10,000 ft and near 300 kt. Then run:
@@ -115,7 +161,7 @@ recover manually. Some modules or bindings can reverse an exported axis. If the
 shadow/live response is reversed, stop immediately and adjust the documented
 sign constants near the top of `dcs/DCSAIPilotExport.lua`.
 
-## 4. Arm deterministic flight
+## 5. Arm deterministic flight
 
 Only after shadow telemetry looks correct:
 
@@ -127,7 +173,7 @@ Press `Ctrl+C` to send a disarm packet and exit. Independently, each live comman
 expires after 0.25 simulation seconds. If Python stalls, disconnects, or stops
 receiving fresh telemetry, the Lua bridge stops applying axes.
 
-## 5. Let the OpenAI planner direct the flight
+## 6. Let the OpenAI planner direct the flight
 
 Install the optional SDK and set an API key in the process environment:
 

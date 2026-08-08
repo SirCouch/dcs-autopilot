@@ -22,6 +22,7 @@ $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 python -m dcs_ai_pilot demo
 python -m dcs_ai_pilot doctor
+uv run python scripts/probe_mcp.py
 texlua dcs/verify_export.lua dcs/DCSAIPilotExport.lua
 ```
 
@@ -34,3 +35,7 @@ Every controller change needs an offline simulator assertion. Every protocol
 change needs Python parsing/encoding tests and a matching Lua change. Live DCS
 testing starts in shadow mode; document the aircraft module, weather, loadout,
 altitude, airspeed, and axis-sign calibration used.
+
+MCP status tools must remain explicitly read-only. Any tool that can activate
+flight control must remain destructive, require the exact user confirmation
+phrase, enforce the airborne arming envelope, and latch disarmed after faults.

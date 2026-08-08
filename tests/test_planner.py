@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 
 from dcs_ai_pilot.models import FlightDirective, Telemetry, Vec3
 from dcs_ai_pilot.planner import OpenAIPlanner, PlannerError

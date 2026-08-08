@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
-from pathlib import Path
 import re
 import shutil
 import tempfile
-
+from contextlib import suppress
+from datetime import datetime
+from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EXPORTER_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotExport.lua"
@@ -69,7 +69,11 @@ def detected_variants(saved_games_root: Path) -> list[Path]:
 
 
 def resolve_variants(saved_games_root: Path, requested: list[str]) -> list[Path]:
-    variants = [saved_games_root / name for name in requested] if requested else detected_variants(saved_games_root)
+    variants = (
+        [saved_games_root / name for name in requested]
+        if requested
+        else detected_variants(saved_games_root)
+    )
     missing = [path for path in variants if not path.is_dir()]
     if missing:
         raise FileNotFoundError(f"DCS Saved Games profile not found: {missing[0]}")
@@ -171,15 +175,15 @@ def uninstall_variant(variant: Path, *, dry_run: bool = False) -> list[str]:
         else:
             destination.unlink()
             messages.append(f"removed {destination}")
-            try:
+            with suppress(OSError):
                 destination.parent.rmdir()
-            except OSError:
-                pass
     return messages
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Install the guarded DCS AI Pilot Export.lua bridge.")
+    parser = argparse.ArgumentParser(
+        description="Install the guarded DCS AI Pilot Export.lua bridge."
+    )
     parser.add_argument("--saved-games-root", type=Path, default=Path.home() / "Saved Games")
     parser.add_argument("--variant", action="append", default=[], metavar="NAME")
     parser.add_argument("--dry-run", action="store_true")
