@@ -248,3 +248,10 @@ controller now resets shadow state at arm, limits normal roll commands to 0.18,
 targets at most 15 degrees of bank, adds roll-rate damping, and automatically
 latches disarmed outside the arming envelope. Repeat live validation must begin
 with a small turn from stable, manually recoverable flight.
+
+The tuned follow-up was flown near 6,200 ft MSL, 5,200-5,600 ft AGL, and
+556-557 kt. A left command changed heading by 7.4 degrees before its conservative
+75-second settle timer, with 4.8 degrees maximum bank. The return-right command
+changed heading by 7.0 degrees into its 3-degree completion tolerance, with
+4.7 degrees maximum bank. Altitude stayed within 40 ft, airspeed stayed within
+1 kt, telemetry remained fresh, and both legs disarmed without a control fault.
