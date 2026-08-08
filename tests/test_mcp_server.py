@@ -10,12 +10,18 @@ class FakeSession:
     def __init__(self) -> None:
         self.calls = []
         self.started = False
+        self.wait_timeout = None
+        self.config = mcp_server.RuntimeConfig(telemetry_timeout_s=0.25)
 
     def start(self):
         self.started = True
 
     def status(self):
         return {"running": True, "armed": False}
+
+    def wait_for_fresh_telemetry(self, timeout_s):
+        self.wait_timeout = timeout_s
+        return True
 
     def set_directive(self, directive):
         self.calls.append(("directive", directive))
@@ -62,6 +68,10 @@ class MCPServerTests(unittest.TestCase):
     def test_tool_handlers_control_the_active_session(self) -> None:
         self.assertFalse(mcp_server.get_flight_status()["armed"])
         self.assertTrue(self.session.started)
+        self.assertEqual(
+            self.session.wait_timeout,
+            self.session.config.telemetry_timeout_s,
+        )
         result = mcp_server.set_flight_directive(180, 18000, 325, "turn south")
         self.assertEqual(result["directive"]["heading_deg"], 180)
         self.assertTrue(mcp_server.arm_flight_control("ARM DCS AI PILOT")["armed"])

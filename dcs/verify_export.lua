@@ -65,7 +65,7 @@ LoGetAngularVelocity = function() return {x = 0.01, y = 0.02, z = 0.03} end
 LoGetIndicatedAirSpeed = function() return 150 end
 LoGetTrueAirSpeed = function() return 155 end
 LoGetVerticalVelocity = function() return 1 end
-LoGetAngleOfAttack = function() return 0.05 end
+LoGetAngleOfAttack = function() return 2.86478897565 end
 LoGetMachNumber = function() return 0.45 end
 LoGetAltitudeAboveGroundLevel = function() return 2900 end
 LoSetCommand = function(identifier, value)
@@ -84,6 +84,8 @@ LuaExportAfterNextFrame()
 assert(#telemetryPackets == 1, "expected one telemetry packet")
 assert(string.find(telemetryPackets[1], '"source":"DCSAIPilot"', 1, true))
 assert(string.find(telemetryPackets[1], '"aircraft":"F-16C_50"', 1, true))
+local aoaValue = tonumber(string.match(telemetryPackets[1], '"aoa_rad":([%+%-]?[%d%.eE]+)'))
+assert(aoaValue and math.abs(aoaValue - 0.05) < 1e-9, telemetryPackets[1])
 
 table.insert(
     commandSocket.received,

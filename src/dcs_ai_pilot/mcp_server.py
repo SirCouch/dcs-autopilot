@@ -90,7 +90,12 @@ server = MCPServer(
 def get_flight_status() -> dict[str, Any]:
     """Read live telemetry, arm state, current targets, axes, and safety diagnostics."""
 
-    return _require_session().status()
+    session = _require_session()
+    # The UDP receiver starts lazily on the first real tool call. Give its
+    # background thread one telemetry timeout to ingest DCS's next 20 Hz packet
+    # so an initial status request does not report a false disconnect.
+    session.wait_for_fresh_telemetry(timeout_s=session.config.telemetry_timeout_s)
+    return session.status()
 
 
 @server.tool(

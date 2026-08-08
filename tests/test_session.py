@@ -121,6 +121,15 @@ class FlightSessionTests(unittest.TestCase):
         self.assertAlmostEqual(status["directive"]["heading_deg"], 57.3, places=1)
         self.assertAlmostEqual(status["directive"]["altitude_ft"], 15000, delta=1)
 
+    def test_wait_for_fresh_telemetry_covers_receiver_startup(self) -> None:
+        self.assertFalse(self.session.wait_for_fresh_telemetry(0.01))
+        self.send(1, 1.0)
+        self.assertTrue(self.session.wait_for_fresh_telemetry(0.5))
+        self.assertTrue(self.session.status()["telemetry_fresh"])
+
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            self.session.wait_for_fresh_telemetry(-1.0)
+
     def test_unvalidated_aircraft_cannot_be_armed(self) -> None:
         self.send(1, 1.0, aircraft="A-10C_2")
         wait_until(lambda: self.session.status()["telemetry_fresh"])

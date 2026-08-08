@@ -161,7 +161,11 @@ local function collectAndSend()
     local ias = callValue(LoGetIndicatedAirSpeed)
     local tas = callValue(LoGetTrueAirSpeed)
     local verticalSpeed = callValue(LoGetVerticalVelocity)
-    local aoa = callValue(LoGetAngleOfAttack)
+    -- The live F-16 export returns geometric AoA in degrees even though the
+    -- legacy DCS Export.lua reference labels LoGetAngleOfAttack as radians.
+    -- Keep the wire field truthful and normalize it before transmission.
+    local aoaDegrees = callValue(LoGetAngleOfAttack)
+    local aoa = type(aoaDegrees) == "number" and math.rad(aoaDegrees) or nil
     local mach = callValue(LoGetMachNumber)
     local agl = callValue(LoGetAltitudeAboveGroundLevel)
 

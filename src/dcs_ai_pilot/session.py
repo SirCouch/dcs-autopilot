@@ -47,6 +47,7 @@ class FlightSession:
 
         self._lock = RLock()
         self._stop_event = Event()
+        self._telemetry_event = Event()
         self._thread: Thread | None = None
         self._receiver: socket.socket | None = None
         self._sender: socket.socket | None = None
@@ -162,6 +163,21 @@ class FlightSession:
         with self._lock:
             return self._status_locked(time.monotonic())
 
+    def wait_for_fresh_telemetry(self, timeout_s: float) -> bool:
+        """Wait briefly for the receiver thread to ingest a fresh DCS packet."""
+
+        if timeout_s < 0.0:
+            raise ValueError("timeout_s must be non-negative")
+        deadline = time.monotonic() + timeout_s
+        while True:
+            with self._lock:
+                if self._telemetry_fresh_locked(time.monotonic()):
+                    return True
+                self._telemetry_event.clear()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0 or not self._telemetry_event.wait(remaining):
+                return False
+
     def _run(self) -> None:
         assert self._receiver is not None
         while not self._stop_event.is_set():
@@ -228,6 +244,7 @@ class FlightSession:
         self._latest = candidate
         self._latest_received_at = received_at
         self._last_packet_sequence = candidate.sequence
+        self._telemetry_event.set()
         if self._armed and candidate.aircraft != self._armed_aircraft:
             self._latch_disarm_locked("aircraft changed; re-arm is required")
 
