@@ -131,18 +131,32 @@ uv run python scripts/install_export.py --variant DCS
 uv run python scripts/install_export.py --uninstall
 ```
 
-## 3. Enable the Codex plugin
+## 3. Enable the Codex MCP tools
 
-This repository contains a complete `.codex-plugin/plugin.json` and `.mcp.json`.
-After registering it in a personal Codex marketplace, install it with:
+For a local checkout, register the already-built virtual-environment launcher
+directly with Codex. This gives the desktop app, CLI, and IDE extension the same
+stdio MCP configuration:
 
 ```powershell
-codex plugin add dcs-ai-pilot@personal
+uv sync
+$pilotMcp = Join-Path (Resolve-Path .).Path ".venv\Scripts\dcs-ai-pilot-mcp.exe"
+codex mcp add dcs-ai-pilot -- $pilotMcp
+codex mcp list
 ```
 
-Open a new Codex thread so the newly installed MCP server is loaded, then ask
-for the current DCS flight status. The MCP session and the standalone CLI both
-bind telemetry port `34390`, so run only one of them at a time.
+Codex CLI `0.147.0` can retain a removed defer-all-tools flag while its tool
+search function is unavailable. Disable that stale compatibility flag if this
+version does not expose the DCS tools:
+
+```powershell
+codex features disable tool_search_always_defer_mcp_tools
+```
+
+Restart the Codex desktop app and open a new thread, then ask for the current
+DCS flight status. The repository also contains plugin packaging manifests,
+but do not install the plugin and direct MCP registration simultaneously: each
+would launch a server competing for telemetry port `34390`. The MCP session and
+standalone CLI likewise cannot run at the same time.
 
 ## 4. Prove telemetry in shadow mode
 
