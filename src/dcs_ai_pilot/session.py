@@ -147,6 +147,11 @@ class FlightSession:
             failure = self._arming_failure_locked(telemetry)
             if failure is not None:
                 raise FlightSessionError(f"control cannot be armed: {failure}")
+            # Shadow mode computes prospective commands while disarmed. Never
+            # apply that accumulated state as a step input when arming live.
+            self.controller.reset()
+            self._previous_model_time = telemetry.model_time
+            self._last_command = AxisCommand()
             self._armed = True
             self._armed_aircraft = telemetry.aircraft
             self._last_disarm_reason = ""
@@ -213,6 +218,15 @@ class FlightSession:
                 if not fresh or not telemetry.controllable:
                     self._send_locked(AxisCommand(), telemetry, armed=False)
                     continue
+                if self._armed:
+                    envelope_failure = self._arming_failure_locked(telemetry)
+                    if envelope_failure is not None:
+                        self._latch_disarm_locked(
+                            f"flight envelope exceeded: {envelope_failure}"
+                        )
+                        self._last_command = AxisCommand()
+                        self._send_locked(AxisCommand(), telemetry, armed=False)
+                        continue
 
                 dt = 0.05
                 if self._previous_model_time is not None:

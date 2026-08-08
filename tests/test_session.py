@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import socket
 import time
 import unittest
@@ -23,6 +24,7 @@ def telemetry_packet(
     model_time: float,
     *,
     aircraft: str = "F-16C_50",
+    bank_rad: float = 0.01,
 ) -> bytes:
     return json.dumps(
         {
@@ -35,7 +37,7 @@ def telemetry_packet(
             "position_m": {"x": 1, "y": 4572, "z": 2},
             "velocity_mps": {"x": 0, "y": 0, "z": 154},
             "angular_velocity_rps": {"x": 0, "y": 0, "z": 0},
-            "attitude_rad": {"heading": 1.0, "pitch": 0.02, "bank": 0.01},
+            "attitude_rad": {"heading": 1.0, "pitch": 0.02, "bank": bank_rad},
             "ias_mps": 154,
             "tas_mps": 160,
             "vertical_speed_mps": 0,
@@ -79,9 +81,21 @@ class FlightSessionTests(unittest.TestCase):
         self.telemetry_sender.close()
         self.command_listener.close()
 
-    def send(self, sequence: int, model_time: float, *, aircraft: str = "F-16C_50") -> None:
+    def send(
+        self,
+        sequence: int,
+        model_time: float,
+        *,
+        aircraft: str = "F-16C_50",
+        bank_rad: float = 0.01,
+    ) -> None:
         self.telemetry_sender.sendto(
-            telemetry_packet(sequence, model_time, aircraft=aircraft),
+            telemetry_packet(
+                sequence,
+                model_time,
+                aircraft=aircraft,
+                bank_rad=bank_rad,
+            ),
             ("127.0.0.1", self.telemetry_port),
         )
 
@@ -103,11 +117,23 @@ class FlightSessionTests(unittest.TestCase):
         with self.assertRaises(FlightSessionError):
             self.session.arm("yes")
 
+        # Let shadow mode accumulate a turn command before arming. Arming must
+        # reset it so the first live packet is slew-limited from neutral.
+        for sequence in range(2, 7):
+            self.send(sequence, 1.0 + (sequence - 1) * 0.05)
+            wait_until(
+                lambda sequence=sequence: self.session.status()["telemetry"][
+                    "model_time_s"
+                ]
+                >= 1.0 + (sequence - 1) * 0.05
+            )
+
         armed = self.session.arm(ARM_CONFIRMATION)
         self.assertTrue(armed["armed"])
-        self.send(2, 1.05)
+        self.send(7, 1.3)
         packet = self.receive_armed_packet()
         self.assertEqual(packet.split("|")[4], "1")
+        self.assertLessEqual(abs(float(packet.split("|")[6])), 0.023)
 
         wait_until(lambda: not self.session.status()["armed"], timeout=1.0)
         status = self.session.status()
@@ -135,6 +161,17 @@ class FlightSessionTests(unittest.TestCase):
         wait_until(lambda: self.session.status()["telemetry_fresh"])
         with self.assertRaisesRegex(FlightSessionError, "only the F-16"):
             self.session.arm(ARM_CONFIRMATION)
+
+    def test_live_envelope_breach_latches_disarmed(self) -> None:
+        self.send(1, 1.0)
+        self.assertTrue(self.session.wait_for_fresh_telemetry(0.5))
+        self.session.arm(ARM_CONFIRMATION)
+
+        self.send(2, 1.05, bank_rad=math.radians(36))
+        wait_until(lambda: not self.session.status()["armed"])
+        status = self.session.status()
+        self.assertIn("flight envelope exceeded", status["last_disarm_reason"])
+        self.assertIn("bank angle", status["last_disarm_reason"])
 
 
 if __name__ == "__main__":

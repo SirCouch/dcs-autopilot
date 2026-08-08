@@ -18,6 +18,8 @@ class SimState:
     altitude_m: float = 3_000.0
     speed_mps: float = 150.0
     vertical_speed_mps: float = 0.0
+    roll_rate_rps: float = 0.0
+    pitch_rate_rps: float = 0.0
     north_m: float = 0.0
     east_m: float = 0.0
 
@@ -32,6 +34,7 @@ class SimState:
                 self.vertical_speed_mps,
                 self.speed_mps * math.cos(self.heading_rad),
             ),
+            angular_velocity_rps=Vec3(self.roll_rate_rps, 0.0, self.pitch_rate_rps),
             heading_rad=self.heading_rad,
             pitch_rad=self.pitch_rad,
             bank_rad=self.bank_rad,
@@ -44,15 +47,15 @@ class SimState:
         )
 
     def step(self, command: AxisCommand, dt: float) -> None:
-        bank_rate = command.roll * math.radians(70.0) - self.bank_rad * 0.55
-        pitch_rate = command.pitch * math.radians(32.0) - self.pitch_rad * 0.45
+        self.roll_rate_rps = command.roll * math.radians(70.0) - self.bank_rad * 0.55
+        self.pitch_rate_rps = command.pitch * math.radians(32.0) - self.pitch_rad * 0.45
         self.bank_rad = clamp(
-            self.bank_rad + bank_rate * dt,
+            self.bank_rad + self.roll_rate_rps * dt,
             math.radians(-80.0),
             math.radians(80.0),
         )
         self.pitch_rad = clamp(
-            self.pitch_rad + pitch_rate * dt,
+            self.pitch_rad + self.pitch_rate_rps * dt,
             math.radians(-35.0),
             math.radians(35.0),
         )

@@ -23,16 +23,18 @@ from .safety import SafetyGate
 
 @dataclass(frozen=True, slots=True)
 class ControllerConfig:
-    max_bank_deg: float = 25.0
+    max_bank_deg: float = 15.0
+    max_roll_command: float = 0.18
     max_climb_mps: float = 10.0
     max_descent_mps: float = 7.0
-    roll_gain: float = 2.2
+    roll_gain: float = 0.75
+    roll_rate_damping: float = 0.35
     vertical_speed_gain: float = 0.055
     pitch_gain: float = 1.2
     throttle_trim: float = 0.62
     throttle_speed_gain: float = 0.012
     pitch_slew_per_s: float = 0.9
-    roll_slew_per_s: float = 1.8
+    roll_slew_per_s: float = 0.45
     throttle_slew_per_s: float = 0.35
 
 
@@ -74,7 +76,17 @@ class FlightController:
             -math.radians(self.config.max_bank_deg),
             math.radians(self.config.max_bank_deg),
         )
-        roll = clamp((desired_bank - telemetry.bank_rad) * self.config.roll_gain, -1.0, 1.0)
+        roll_rate = (
+            telemetry.angular_velocity_rps.x
+            if telemetry.angular_velocity_rps is not None
+            else 0.0
+        )
+        roll = clamp(
+            (desired_bank - telemetry.bank_rad) * self.config.roll_gain
+            - roll_rate * self.config.roll_rate_damping,
+            -self.config.max_roll_command,
+            self.config.max_roll_command,
+        )
 
         altitude_error_m = directive.altitude_ft / METERS_TO_FEET - telemetry.position_m.y
         desired_vertical_speed = clamp(

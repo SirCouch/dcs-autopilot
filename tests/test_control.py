@@ -3,18 +3,25 @@ from __future__ import annotations
 import math
 import unittest
 
-from dcs_ai_pilot.control import FlightController
+from dcs_ai_pilot.control import ControllerConfig, FlightController
 from dcs_ai_pilot.models import AxisCommand, FlightDirective, Telemetry, Vec3
 from dcs_ai_pilot.safety import SafetyGate, SafetyViolation
 from dcs_ai_pilot.simulator import simulate
 
 
-def telemetry(*, heading_deg: float = 0, bank_deg: float = 0, agl_m: float = 3000) -> Telemetry:
+def telemetry(
+    *,
+    heading_deg: float = 0,
+    bank_deg: float = 0,
+    roll_rate_dps: float = 0,
+    agl_m: float = 3000,
+) -> Telemetry:
     return Telemetry(
         sequence=1,
         model_time=1,
         aircraft="F-16C_50",
         position_m=Vec3(0, 4572, 0),
+        angular_velocity_rps=Vec3(math.radians(roll_rate_dps), 0, 0),
         heading_rad=math.radians(heading_deg),
         pitch_rad=0,
         bank_rad=math.radians(bank_deg),
@@ -42,6 +49,27 @@ class ControlTests(unittest.TestCase):
         )
         self.assertLessEqual(guarded.roll, -0.75)
 
+    def test_live_turn_command_is_gentle_and_rate_damped(self) -> None:
+        config = ControllerConfig()
+        controller = FlightController(config=config)
+        target = FlightDirective(heading_deg=90, altitude_ft=15000, airspeed_kts=300)
+        command = AxisCommand()
+        for _ in range(20):
+            command = controller.update(telemetry(), target, dt=0.05)
+        self.assertLessEqual(abs(command.roll), config.max_roll_command)
+
+        controller.reset()
+        for _ in range(20):
+            calm_command = controller.update(telemetry(), target, dt=0.05)
+        controller.reset()
+        for _ in range(20):
+            rolling_command = controller.update(
+                telemetry(roll_rate_dps=20),
+                target,
+                dt=0.05,
+            )
+        self.assertLess(rolling_command.roll, calm_command.roll)
+
     def test_target_bounds_reject_unsafe_directive(self) -> None:
         with self.assertRaises(SafetyViolation):
             SafetyGate().validate_directive(
@@ -50,9 +78,12 @@ class ControlTests(unittest.TestCase):
 
     def test_offline_controller_converges(self) -> None:
         target = FlightDirective(heading_deg=90, altitude_ft=15000, airspeed_kts=300)
-        final = simulate(target, duration_s=180)[-1]
+        trace = simulate(target, duration_s=180)
+        final = trace[-1]
         heading_error = abs((final.heading_deg - 90 + 180) % 360 - 180)
+        maximum_bank = max(abs(math.degrees(sample.bank_rad or 0.0)) for sample in trace)
         self.assertLess(heading_error, 8)
+        self.assertLessEqual(maximum_bank, 18)
         self.assertLess(abs(final.altitude_ft - 15000), 600)
         self.assertLess(abs(final.ias_kts - 300), 25)
 

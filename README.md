@@ -220,8 +220,8 @@ state and ignores malformed, stale, expired, or out-of-order commands.
 
 ## Known risks and limitations
 
-- `LoSetCommand` behavior can vary by DCS module and binding setup. The F-16C
-  axis directions and throttle range require a live calibration pass.
+- `LoSetCommand` behavior can vary by DCS module and binding setup. Recalibrate
+  after changing the module, input bindings, or exporter command signs.
 - DCS servers can restrict exported state; this project is intended for local
   single-player practice.
 - The envelope guard is not a terrain-avoidance or collision-avoidance system.
@@ -230,3 +230,21 @@ state and ignores malformed, stale, expired, or out-of-order commands.
   not make unattended operation safe.
 
 Never leave an armed session unattended.
+
+## Live calibration record
+
+On 2026-08-07, the guarded MCP path was tested in the DCS Open Beta F-16C_50
+in a local airborne mission. Weather and loadout were not captured. A stable
+hold at roughly 14,800 ft MSL and 343 kt verified pitch and roll command signs:
+positive pitch was nose-up and negative roll produced left bank. Throttle
+response used the documented inverted DCS export axis. The eight-second hold
+kept heading at 119 degrees and altitude within 27 ft, with no telemetry or
+controller errors.
+
+The first 25-degree left-turn calibration began around 15,700 ft MSL and 440 kt.
+The original roll command reached -0.61 and produced 35.6 degrees of left bank
+in under one second, so the external monitor aborted and disarmed. The calibrated
+controller now resets shadow state at arm, limits normal roll commands to 0.18,
+targets at most 15 degrees of bank, adds roll-rate damping, and automatically
+latches disarmed outside the arming envelope. Repeat live validation must begin
+with a small turn from stable, manually recoverable flight.
