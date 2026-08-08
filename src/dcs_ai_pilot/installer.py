@@ -1,0 +1,202 @@
+"""Conservative installer for the Saved Games/DCS/Scripts Export.lua hook."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+from pathlib import Path
+import re
+import shutil
+import tempfile
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+EXPORTER_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotExport.lua"
+BEGIN_MARKER = b"-- DCS AI Pilot BEGIN (managed by install_export.py)"
+END_MARKER = b"-- DCS AI Pilot END"
+MANAGED_PATTERN = re.compile(
+    rb"(?m)^" + re.escape(BEGIN_MARKER) + rb"\r?\n.*?^" + re.escape(END_MARKER) + rb"(?:\r?\n)?",
+    re.DOTALL,
+)
+
+
+def loader_block(newline: bytes) -> bytes:
+    return newline.join(
+        (
+            BEGIN_MARKER,
+            b"pcall(function()",
+            b'    local lfs = require("lfs")',
+            b"    dofile(lfs.writedir() .. [[Scripts\\DCSAIPilot\\DCSAIPilotExport.lua]])",
+            b"end)",
+            END_MARKER,
+            b"",
+        )
+    )
+
+
+def remove_managed_block(original: bytes) -> bytes:
+    return MANAGED_PATTERN.sub(b"", original)
+
+
+def install_export_bytes(original: bytes) -> bytes:
+    newline = b"\r\n" if b"\r\n" in original else b"\n"
+    unmanaged = remove_managed_block(original).rstrip(b"\r\n")
+    prefix = unmanaged + newline * 2 if unmanaged else b""
+    return prefix + loader_block(newline)
+
+
+def uninstall_export_bytes(original: bytes) -> bytes:
+    updated = remove_managed_block(original)
+    if updated == original:
+        return original
+    newline = b"\r\n" if b"\r\n" in original else b"\n"
+    return updated.rstrip(b"\r\n") + newline if updated.strip() else b""
+
+
+def detected_variants(saved_games_root: Path) -> list[Path]:
+    if not saved_games_root.is_dir():
+        return []
+    return sorted(
+        (
+            child
+            for child in saved_games_root.iterdir()
+            if child.is_dir()
+            and child.name.lower().startswith("dcs")
+            and ((child / "Config").exists() or (child / "Scripts").exists())
+        ),
+        key=lambda item: item.name.lower(),
+    )
+
+
+def resolve_variants(saved_games_root: Path, requested: list[str]) -> list[Path]:
+    variants = [saved_games_root / name for name in requested] if requested else detected_variants(saved_games_root)
+    missing = [path for path in variants if not path.is_dir()]
+    if missing:
+        raise FileNotFoundError(f"DCS Saved Games profile not found: {missing[0]}")
+    if not variants:
+        raise FileNotFoundError(f"no DCS Saved Games profiles found below {saved_games_root}")
+    return variants
+
+
+def _backup(path: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = path.with_name(f"{path.name}.dcs-ai-pilot-{stamp}.bak")
+    suffix = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.dcs-ai-pilot-{stamp}-{suffix}.bak")
+        suffix += 1
+    shutil.copy2(path, candidate)
+    return candidate
+
+
+def _atomic_write(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        with open(descriptor, "wb", closefd=True) as stream:
+            stream.write(content)
+            stream.flush()
+        temporary.replace(path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def install_variant(
+    variant: Path,
+    *,
+    exporter_source: Path = EXPORTER_SOURCE,
+    dry_run: bool = False,
+) -> list[str]:
+    source = exporter_source.read_bytes()
+    if b"DCSAIPilotExport v1" not in source:
+        raise RuntimeError(f"unrecognized exporter source: {exporter_source}")
+    scripts = variant / "Scripts"
+    export_lua = scripts / "Export.lua"
+    destination = scripts / "DCSAIPilot" / "DCSAIPilotExport.lua"
+    original = export_lua.read_bytes() if export_lua.exists() else b""
+    updated = install_export_bytes(original)
+    messages: list[str] = []
+    if updated != original:
+        if dry_run:
+            messages.append(f"would update {export_lua}")
+        else:
+            if export_lua.exists():
+                messages.append(f"backed up Export.lua to {_backup(export_lua).name}")
+            _atomic_write(export_lua, updated)
+            messages.append(f"updated {export_lua}")
+    else:
+        messages.append(f"loader already current in {export_lua}")
+
+    current = destination.read_bytes() if destination.exists() else None
+    if current != source:
+        if dry_run:
+            messages.append(f"would copy exporter to {destination}")
+        else:
+            if destination.exists() and b"DCSAIPilotExport v1" not in (current or b""):
+                messages.append(f"backed up existing exporter to {_backup(destination).name}")
+            _atomic_write(destination, source)
+            messages.append(f"copied exporter to {destination}")
+    else:
+        messages.append(f"exporter already current at {destination}")
+    return messages
+
+
+def uninstall_variant(variant: Path, *, dry_run: bool = False) -> list[str]:
+    scripts = variant / "Scripts"
+    export_lua = scripts / "Export.lua"
+    destination = scripts / "DCSAIPilot" / "DCSAIPilotExport.lua"
+    messages: list[str] = []
+    if export_lua.exists():
+        original = export_lua.read_bytes()
+        updated = uninstall_export_bytes(original)
+        if updated != original:
+            if dry_run:
+                messages.append(f"would remove loader from {export_lua}")
+            else:
+                backup = _backup(export_lua)
+                _atomic_write(export_lua, updated)
+                messages.append(f"removed loader (backup {backup.name})")
+        else:
+            messages.append(f"no managed loader in {export_lua}")
+    if destination.exists():
+        content = destination.read_bytes()
+        if b"DCSAIPilotExport v1" not in content:
+            messages.append(f"left unrecognized exporter untouched: {destination}")
+        elif dry_run:
+            messages.append(f"would remove {destination}")
+        else:
+            destination.unlink()
+            messages.append(f"removed {destination}")
+            try:
+                destination.parent.rmdir()
+            except OSError:
+                pass
+    return messages
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Install the guarded DCS AI Pilot Export.lua bridge.")
+    parser.add_argument("--saved-games-root", type=Path, default=Path.home() / "Saved Games")
+    parser.add_argument("--variant", action="append", default=[], metavar="NAME")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--uninstall", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        variants = resolve_variants(args.saved_games_root.resolve(), args.variant)
+        operation = uninstall_variant if args.uninstall else install_variant
+        for variant in variants:
+            print(f"{'Uninstalling from' if args.uninstall else 'Installing into'} {variant.name}")
+            for message in operation(variant, dry_run=args.dry_run):
+                print(f"  {message}")
+    except (FileNotFoundError, OSError, RuntimeError) as exc:
+        print(f"ERROR: {exc}")
+        return 1
+    if args.dry_run:
+        print("Dry run only; no files changed.")
+    else:
+        print("Done. Restart DCS if it is running.")
+    return 0

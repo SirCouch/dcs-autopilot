@@ -1,0 +1,176 @@
+"""Shared flight-state and command models."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Mapping
+
+
+MPS_TO_KNOTS = 1.9438444924406
+METERS_TO_FEET = 3.2808398950131
+
+
+def clamp(value: float, lower: float, upper: float) -> float:
+    return max(lower, min(upper, value))
+
+
+def wrap_radians(angle: float) -> float:
+    return (angle + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _finite_float(value: Any, name: str, *, optional: bool = False) -> float | None:
+    if value is None and optional:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be a finite number")
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class Vec3:
+    x: float
+    y: float
+    z: float
+
+    @classmethod
+    def from_mapping(cls, value: Any, name: str) -> Vec3:
+        if not isinstance(value, Mapping):
+            raise ValueError(f"{name} must be an object")
+        return cls(
+            x=float(_finite_float(value.get("x"), f"{name}.x")),
+            y=float(_finite_float(value.get("y"), f"{name}.y")),
+            z=float(_finite_float(value.get("z"), f"{name}.z")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Telemetry:
+    sequence: int
+    model_time: float
+    aircraft: str | None
+    position_m: Vec3 | None = None
+    velocity_mps: Vec3 | None = None
+    angular_velocity_rps: Vec3 | None = None
+    heading_rad: float | None = None
+    pitch_rad: float | None = None
+    bank_rad: float | None = None
+    ias_mps: float | None = None
+    tas_mps: float | None = None
+    vertical_speed_mps: float | None = None
+    aoa_rad: float | None = None
+    mach: float | None = None
+    agl_m: float | None = None
+
+    @property
+    def occupied(self) -> bool:
+        return self.aircraft is not None
+
+    @property
+    def controllable(self) -> bool:
+        return all(
+            value is not None
+            for value in (
+                self.position_m,
+                self.heading_rad,
+                self.pitch_rad,
+                self.bank_rad,
+                self.ias_mps,
+                self.vertical_speed_mps,
+            )
+        )
+
+    @property
+    def altitude_ft(self) -> float | None:
+        return None if self.position_m is None else self.position_m.y * METERS_TO_FEET
+
+    @property
+    def heading_deg(self) -> float | None:
+        return None if self.heading_rad is None else math.degrees(self.heading_rad) % 360.0
+
+    @property
+    def ias_kts(self) -> float | None:
+        return None if self.ias_mps is None else self.ias_mps * MPS_TO_KNOTS
+
+    def planner_payload(self) -> dict[str, Any]:
+        return {
+            "aircraft": self.aircraft,
+            "model_time_s": round(self.model_time, 3),
+            "heading_deg": _rounded(self.heading_deg),
+            "altitude_ft_msl": _rounded(self.altitude_ft),
+            "altitude_ft_agl": _rounded(
+                None if self.agl_m is None else self.agl_m * METERS_TO_FEET
+            ),
+            "airspeed_kts": _rounded(self.ias_kts),
+            "vertical_speed_fpm": _rounded(
+                None
+                if self.vertical_speed_mps is None
+                else self.vertical_speed_mps * METERS_TO_FEET * 60.0
+            ),
+            "pitch_deg": _rounded(
+                None if self.pitch_rad is None else math.degrees(self.pitch_rad)
+            ),
+            "bank_deg": _rounded(
+                None if self.bank_rad is None else math.degrees(self.bank_rad)
+            ),
+            "aoa_deg": _rounded(None if self.aoa_rad is None else math.degrees(self.aoa_rad)),
+            "mach": _rounded(self.mach, 3),
+        }
+
+
+def _rounded(value: float | None, digits: int = 1) -> float | None:
+    return None if value is None else round(value, digits)
+
+
+@dataclass(frozen=True, slots=True)
+class FlightDirective:
+    heading_deg: float
+    altitude_ft: float
+    airspeed_kts: float
+    rationale: str = ""
+    source: str = "operator"
+
+    def normalized(self) -> FlightDirective:
+        values = (self.heading_deg, self.altitude_ft, self.airspeed_kts)
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("flight directive values must be finite")
+        return FlightDirective(
+            heading_deg=self.heading_deg % 360.0,
+            altitude_ft=self.altitude_ft,
+            airspeed_kts=self.airspeed_kts,
+            rationale=self.rationale[:240],
+            source=self.source,
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "heading_deg": round(self.heading_deg % 360.0, 1),
+            "altitude_ft": round(self.altitude_ft),
+            "airspeed_kts": round(self.airspeed_kts),
+            "rationale": self.rationale,
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AxisCommand:
+    """Normalized semantic axes; positive pitch means nose-up."""
+
+    pitch: float = 0.0
+    roll: float = 0.0
+    rudder: float = 0.0
+    throttle: float = 0.0
+
+    def bounded(self) -> AxisCommand:
+        values = (self.pitch, self.roll, self.rudder, self.throttle)
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("axis commands must be finite")
+        return AxisCommand(
+            pitch=clamp(self.pitch, -1.0, 1.0),
+            roll=clamp(self.roll, -1.0, 1.0),
+            rudder=clamp(self.rudder, -1.0, 1.0),
+            throttle=clamp(self.throttle, 0.0, 1.0),
+        )
