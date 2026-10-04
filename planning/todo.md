@@ -157,7 +157,13 @@ already follow this pattern.
   - Intercept the tanker track from any distance, then move to observation and
     precontact.
   - Offline simulator first, then shadow.
-- [ ] **Orbit and racetrack.** Qualify station keeping and transfer in tanker
+- [~] **Orbit and racetrack** (offline evidence; live qualification still to do).
+  - A steady orbit turns below 0.027 rad/s up to 30 degrees of bank, but a
+    2 deg/s roll-in adds about 0.035 rad/s, so the total-rate check faults at
+    every roll-in.
+  - The opt-in `max_tanker_roll_rate_rps` (e.g. 0.06) splits the roll out;
+    20-25 degree orbits then complete transfer offline.
+  - The default is unchanged until qualified live. Qualify station keeping and transfer in tanker
   turns; revisit the 0.040 rad/s cap.
 
 ## Phase 4: live qualification (needs the user's arming phrase for each trial)

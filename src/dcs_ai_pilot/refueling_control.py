@@ -95,6 +95,13 @@ class RefuelingConfig:
     disconnect_timeout_s: float = 5.0
     throttle_trim: float = 0.60
     max_tanker_angular_rate_rps: float = 0.035
+    # Opt-in, not yet live-qualified. When set, the limit above applies only to
+    # the turning component of the tanker's rotation; rotation about its own
+    # longitudinal axis (roll-in and roll-out) gets this separate limit. A
+    # steady orbit stays below 0.027 rad/s up to 30 degrees of bank, but a
+    # 2 deg/s roll-in adds about 0.035 rad/s, so the total-rate check faults
+    # at every roll-in (V9 measured 0.0405).
+    max_tanker_roll_rate_rps: float | None = None
     # Contact during CLOSURE within this distance of contact_m is accepted and
     # held where it occurred (the boom operator connects within an envelope).
     # Farther away, the station is miscalibrated: disconnect and separate.
@@ -160,6 +167,12 @@ class RefuelingConfig:
             raise ValueError("invalid disconnect timing or throttle trim")
         if not 0 < self.max_tanker_angular_rate_rps <= .040:
             raise ValueError("tanker angular-rate limit must be in (0, 0.040] rad/s")
+        if self.max_tanker_roll_rate_rps is not None and (
+            isinstance(self.max_tanker_roll_rate_rps, bool)
+            or not isinstance(self.max_tanker_roll_rate_rps, (int, float))
+            or not 0 < self.max_tanker_roll_rate_rps <= .07
+        ):
+            raise ValueError("tanker roll-rate limit must be in (0, 0.07] rad/s")
         tuning = (self.contact_acceptance_m, self.contact_wait_s, self.pitch_velocity_gain,
                   self.throttle_proportional_gain, self.throttle_integral_gain,
                   self.pitch_integral_gain, self.pitch_integral_limit,
@@ -300,10 +313,21 @@ class RefuelingController:
         p, v = relative.position_m, relative.velocity_mps
         if norm(p) > 250 or norm(v) > 12:
             self._fault("refueling proximity or relative speed envelope exceeded")
-        rate = norm(tanker.angular_velocity_rps)
-        if rate > self.config.max_tanker_angular_rate_rps:
-            self._fault(f"tanker angular rate {rate:.5f} rad/s exceeds "
-                        f"{self.config.max_tanker_angular_rate_rps:.5f} limit")
+        omega = tanker.angular_velocity_rps
+        if self.config.max_tanker_roll_rate_rps is None:
+            rate = norm(omega)
+            if rate > self.config.max_tanker_angular_rate_rps:
+                self._fault(f"tanker angular rate {rate:.5f} rad/s exceeds "
+                            f"{self.config.max_tanker_angular_rate_rps:.5f} limit")
+        else:
+            roll_rate = dot(omega, tanker.forward)
+            turn_rate = norm(sub(omega, scale(tanker.forward, roll_rate)))
+            if turn_rate > self.config.max_tanker_angular_rate_rps:
+                self._fault(f"tanker turn rate {turn_rate:.5f} rad/s exceeds "
+                            f"{self.config.max_tanker_angular_rate_rps:.5f} limit")
+            if abs(roll_rate) > self.config.max_tanker_roll_rate_rps:
+                self._fault(f"tanker roll rate {abs(roll_rate):.5f} rad/s exceeds "
+                            f"{self.config.max_tanker_roll_rate_rps:.5f} limit")
         if self.stage not in {"BREAKAWAY", "SEPARATE", "COMPLETE"} and (
             obs.clearance == "breakaway"
             or p.x > self.config.contact_m.x + 4

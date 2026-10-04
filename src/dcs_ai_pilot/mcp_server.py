@@ -325,7 +325,7 @@ def prepare_refueling_profile(
     maximum_duration_s: float = 10, radio_mission: str | None = None,
     contact_calibration: str = "", target_fuel_gain: float | None = None,
     target_fuel_fraction: float | None = None, throttle_trim: float | None = None,
-    max_tanker_angular_rate_rps: float = .035,
+    max_tanker_angular_rate_rps: float = .035, max_tanker_roll_rate_rps: float | None = None,
 ) -> dict[str, Any]:
     """Prepare disarmed F-16/KC-135 shadow guidance from newly appended DCS frames.
 
@@ -343,7 +343,10 @@ def prepare_refueling_profile(
     capacity has transferred. Without it, the jet fills to
     ``target_fuel_fraction``, or until flow stops if it arrived above that.
     ``throttle_trim`` only seeds the throttle integrator, which learns the
-    jet's real trim.
+    jet's real trim. ``max_tanker_roll_rate_rps`` (opt-in, not live-qualified)
+    limits the tanker's roll-in rate separately, so the angular-rate limit
+    applies only to its turn. Without it, a 2 deg/s roll-in into an orbit
+    exceeds the total-rate limit.
     """
     contact_m = None
     if contact_calibration:
@@ -357,6 +360,7 @@ def prepare_refueling_profile(
         target_fuel_fraction=target_fuel_fraction,
         throttle_trim=throttle_trim,
         max_tanker_angular_rate_rps=max_tanker_angular_rate_rps,
+        max_tanker_roll_rate_rps=max_tanker_roll_rate_rps,
     )
 
 

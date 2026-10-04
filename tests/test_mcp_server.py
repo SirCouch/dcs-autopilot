@@ -174,6 +174,7 @@ class MCPServerTests(unittest.TestCase):
             "precontact_only": True, "maximum_duration_s": 10, "radio_mission": None,
             "contact_m": None, "target_fuel_gain": None, "target_fuel_fraction": None,
             "throttle_trim": None, "max_tanker_angular_rate_rps": .035,
+            "max_tanker_roll_rate_rps": None,
         }))
         self.assertFalse(mcp_server.prepare_refueling_profile(
             "Arco", target_fuel_gain=.1, throttle_trim=.48)["armed"])

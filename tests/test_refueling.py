@@ -308,6 +308,28 @@ class RefuelingControlTests(unittest.TestCase):
         self.assertGreaterEqual(plant.fuel, .999)
         self.assertEqual(controller.stage, "COMPLETE")
 
+    def test_tanker_roll_in_trips_the_total_rate_limit_unless_roll_is_split_out(self):
+        """A 25-degree orbit turns at 0.022 rad/s, but a 2 deg/s roll-in adds 0.035 rad/s."""
+        default = run_scenario(turn_bank_deg=25, tanker_roll_rate_dps=2.0, duration_s=300)
+        self.assertEqual(default["final_stage"], "FAULT")
+        self.assertIn("tanker angular rate", default["fault"])
+
+        split = replace(RefuelingConfig(), max_tanker_roll_rate_rps=.06)
+        orbit = run_scenario(turn_bank_deg=25, tanker_roll_rate_dps=2.0, config=split,
+                             duration_s=300)
+        self.assertEqual(orbit["final_stage"], "COMPLETE")
+        self.assertIn("TRANSFER", [row["stage"] for row in orbit["stages"]])
+
+        # The turning component keeps its own limit: 30 degrees at 150 m/s is too fast.
+        steep = run_scenario(turn_bank_deg=30, tanker_roll_rate_dps=1.0, config=split,
+                             duration_s=300)
+        self.assertIn("tanker turn rate", steep["fault"] or "")
+
+    def test_tanker_roll_rate_limit_is_bounded(self):
+        for value in (0.0, -0.01, 0.08, True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                replace(RefuelingConfig(), max_tanker_roll_rate_rps=value)
+
     def test_large_positive_fuel_signal_jump_is_a_latched_fault(self):
         plant, controller = RefuelingPlant(), RefuelingController()
         for seq in range(2000):

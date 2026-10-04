@@ -407,7 +407,7 @@ class FlightSession:
         maximum_duration_s: float = 10, max_tanker_angular_rate_rps: float = .035,
         radio_mission: str | None = None, contact_m: Vec3 | None = None,
         target_fuel_gain: float | None = None, target_fuel_fraction: float | None = None,
-        throttle_trim: float | None = None,
+        throttle_trim: float | None = None, max_tanker_roll_rate_rps: float | None = None,
     ) -> dict[str, Any]:
         """Prepare a disarmed experimental profile and tail only new DCS frames.
 
@@ -437,6 +437,8 @@ class FlightSession:
                 config = replace(config, target_fuel_fraction=target_fuel_fraction)
             if throttle_trim is not None:
                 config = replace(config, throttle_trim=throttle_trim)
+            if max_tanker_roll_rate_rps is not None:
+                config = replace(config, max_tanker_roll_rate_rps=max_tanker_roll_rate_rps)
             if log_path:
                 path = Path(log_path)
             else:
