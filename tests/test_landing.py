@@ -2419,5 +2419,142 @@ class LandingProfileTests(unittest.TestCase):
         self.assertEqual(rollout.throttle, 0)
 
 
+class GearDownFinalPlant:
+    """Wings-level gear-down F-16 pitch response, fitted to live finals.
+
+    Least-squares fit (RMS 0.67) to the 2026-10-04 17:01 and 17:33 Al Dhafra
+    traces: stick commands pitch rate through an FLCS lag, and the path
+    follows the AoA excess through a lift lag. Speed is held constant.
+    """
+
+    RATE_DEG_S_PER_STICK = 13.8
+    ZERO_RATE_STICK = 0.15
+    AOA_FEEDBACK = 0.029
+    AOA_FEEDBACK_REFERENCE_DEG = 12.3
+    FLCS_LAG_S = 0.82
+    LEVEL_AOA_DEG = 7.47
+    PATH_LAG_S = 2.39
+
+    def __init__(
+        self, *, along_m: float, height_ft: float, vertical_speed_fpm: float, speed_kts: float,
+    ) -> None:
+        self.speed_mps = speed_kts / MPS_TO_KNOTS
+        self.path_rad = math.asin(vertical_speed_fpm * 0.3048 / 60.0 / self.speed_mps)
+        self.pitch_rad = self.path_rad + math.radians(self.LEVEL_AOA_DEG)
+        self.pitch_rate_rps = 0.0
+        self.along_m = along_m
+        self.height_m = height_ft * 0.3048
+        self.time_s = 100.0
+
+    @property
+    def vertical_speed_fpm(self) -> float:
+        return self.speed_mps * math.sin(self.path_rad) / 0.3048 * 60.0
+
+    def telemetry(self) -> Telemetry:
+        vertical_speed_mps = self.speed_mps * math.sin(self.path_rad)
+        return Telemetry(
+            sequence=int(self.time_s * 100),
+            model_time=self.time_s,
+            aircraft="F-16C_50",
+            position_m=Vec3(self.along_m, RUNWAY.threshold_y_m + self.height_m, 0.0),
+            velocity_mps=Vec3(self.speed_mps * math.cos(self.path_rad), vertical_speed_mps, 0.0),
+            angular_velocity_rps=Vec3(0.0, 0.0, self.pitch_rate_rps),
+            heading_rad=0.0,
+            pitch_rad=self.pitch_rad,
+            bank_rad=0.0,
+            ias_mps=self.speed_mps,
+            tas_mps=self.speed_mps,
+            vertical_speed_mps=vertical_speed_mps,
+            aoa_rad=self.pitch_rad - self.path_rad,
+            agl_m=self.height_m,
+            gear_nose=1.0,
+            gear_left=1.0,
+            gear_right=1.0,
+        )
+
+    def step(self, stick: float, dt: float) -> None:
+        aoa_deg = math.degrees(self.pitch_rad - self.path_rad)
+        commanded_rate = math.radians(self.RATE_DEG_S_PER_STICK * (
+            stick - self.ZERO_RATE_STICK
+            - self.AOA_FEEDBACK * (aoa_deg - self.AOA_FEEDBACK_REFERENCE_DEG)
+        ))
+        self.pitch_rate_rps += (commanded_rate - self.pitch_rate_rps) * min(
+            1.0, dt / self.FLCS_LAG_S,
+        )
+        self.pitch_rad += self.pitch_rate_rps * dt
+        self.path_rad += math.radians((aoa_deg - self.LEVEL_AOA_DEG) / self.PATH_LAG_S) * dt
+        self.along_m += self.speed_mps * math.cos(self.path_rad) * dt
+        self.height_m += self.speed_mps * math.sin(self.path_rad) * dt
+        self.time_s += dt
+
+
+class GearDownFinalApproachTests(unittest.TestCase):
+    def fly_final(self, *, height_ft: float, vertical_speed_fpm: float) -> list[float]:
+        """Fly FINAL from 2,346 m out down to 150 ft; return each sample's sink."""
+
+        runway = replace(RUNWAY, airbase="Al Dhafra AFB", designator="13",
+                         width_m=60.0, length_m=3_475.8)
+        profile = LandingProfileExecutor(runway, traffic_side="left")
+        plant = GearDownFinalPlant(
+            along_m=-2_346.0, height_ft=height_ft,
+            vertical_speed_fpm=vertical_speed_fpm, speed_kts=180.0,
+        )
+        samples = []
+        while plant.height_m > 150.0 * 0.3048:
+            command = profile.update(plant.telemetry(), mission("FINAL"), dt=0.05)
+            self.assertEqual(profile.last_guidance.control_stage, "FINAL")
+            plant.step(command.pitch, 0.05)
+            samples.append(plant.vertical_speed_fpm)
+        return samples
+
+    def test_level_rollout_entry_does_not_dive_through_the_sink_guard(self) -> None:
+        """17:33 live entry: 384 ft above the threshold, 2,346 m out, +453 fpm."""
+
+        samples = self.fly_final(height_ft=384.0, vertical_speed_fpm=453.0)
+        # At this 180-kt test speed the undamped full push reached -1,825 fpm
+        # (-2,380 fpm at 208 kt live); the bounded, damped loop about -1,565.
+        self.assertGreater(min(samples), -1_700.0)
+
+    def test_high_level_entry_converges_inside_the_envelope_guard(self) -> None:
+        """150 ft above a 3-degree path and level: the old loop sank 2,630 fpm."""
+
+        on_path_ft = (2_346.0 + 305.0) * math.tan(math.radians(3.0)) / 0.3048
+        samples = self.fly_final(height_ft=on_path_ft + 150.0, vertical_speed_fpm=0.0)
+        self.assertGreater(min(samples), -2_150.0)
+
+
+class FinalTurnRolloutFloorTests(unittest.TestCase):
+    def rollout_command(self, bank_deg: float) -> AxisCommand:
+        """Above target and climbing on the roll-out, the vertical terms push."""
+
+        runway = replace(RUNWAY, airbase="Al Dhafra AFB", designator="13",
+                         width_m=60.0, length_m=3_475.8)
+        profile = LandingProfileExecutor(runway, traffic_side="left")
+        profile.guidance(
+            telemetry(along_m=-1_574.2, lateral_m=-2_502.1, heading_deg=175.66,
+                      ias_kts=207.0, agl_ft=1_293.0, bank_deg=0.9,
+                      vertical_speed_fpm=-360.0),
+            mission("DOWNWIND"),
+        )
+        command = AxisCommand()
+        for _ in range(40):
+            command = profile.update(
+                telemetry(along_m=-2_811.3, lateral_m=-64.8, heading_deg=2.66,
+                          ias_kts=207.7, agl_ft=430.0, pitch_deg=8.7, bank_deg=bank_deg,
+                          aoa_deg=7.5, vertical_speed_fpm=450.0),
+                mission("FINAL_TURN"),
+                dt=0.1,
+            )
+        self.assertEqual(profile.last_guidance.control_stage, "FINAL_TURN")
+        return command
+
+    def test_rollout_may_push_to_start_the_descent(self) -> None:
+        # Live 17:33: zero stick held attitude and the jet reached FINAL at +453 fpm.
+        self.assertLess(self.rollout_command(-5.0).pitch, -0.05)
+
+    def test_steep_bank_keeps_the_zero_floor(self) -> None:
+        self.assertGreaterEqual(self.rollout_command(-40.0).pitch, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

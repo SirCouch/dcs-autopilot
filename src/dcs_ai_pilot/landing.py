@@ -90,6 +90,14 @@ PRETURN_RATE_INTEGRAL_LIMIT = 0.15
 FINAL_TURN_MAX_DESCENT_MPS = 13.5
 FINAL_TURN_SINK_GUARD_MPS = -9.0
 FINAL_TURN_MIN_PITCH_COMMAND = 0.0
+# In the last FINAL_TURN_ROLLOUT_PUSH_COURSE_DEG of the turn, below
+# FINAL_TURN_ROLLOUT_PUSH_BANK_DEG, the floor eases linearly to this at wings
+# level. Gear down, zero stick holds pitch attitude, so a zero floor turns the
+# roll-out's growing vertical lift into a climb (2026-10-04). Never on the
+# roll-in: forward stick there diverged into a sinking steep turn (23:33).
+FINAL_TURN_ROLLOUT_MIN_PITCH_COMMAND = -0.10
+FINAL_TURN_ROLLOUT_PUSH_BANK_DEG = 30.0
+FINAL_TURN_ROLLOUT_PUSH_COURSE_DEG = 45.0
 FINAL_TURN_FORWARD_SLEW_PER_S = 0.20
 FINAL_TURN_PULL_SLEW_PER_S = 2.50
 FINAL_TURN_AOA_PITCH_GAIN = 0.105
@@ -127,6 +135,13 @@ FINAL_CAPTURE_MAX_BANK_DEG = 45.0
 FINAL_CAPTURE_BANK_PER_DEG = 3.0
 FINAL_CAPTURE_HEADING_BANK_GAIN = 3.0
 FINAL_APPROACH_HEADING_BANK_GAIN = 3.5
+# Final-approach vertical loop: largest vertical-speed reduction asked for at
+# once, and stick per rad/s of pitch-attitude rate (recovery flies 3.0 live).
+FINAL_APPROACH_PUSH_ERROR_LIMIT_MPS = 3.0
+FINAL_APPROACH_PITCH_RATE_DAMPING = 3.0
+# Largest sink the glidepath correction may ask for (about 1,670 fpm), leaving
+# room for overshoot below the 2,360-fpm envelope guard. It was 10.5 m/s.
+FINAL_APPROACH_MAX_SINK_MPS = 8.5
 FINAL_CENTERLINE_LOOKAHEAD_M = 400.0
 FINAL_CENTERLINE_INTERCEPT_LIMIT_DEG = 12.0
 FINAL_CENTERLINE_POSITION_GAIN = 3.0
@@ -1776,6 +1791,15 @@ class LandingProfileExecutor:
                 > desired_vertical_speed + FINAL_TURN_AOA_TRIM_RELEASE_MPS
             ):
                 aoa_correction = 0.0
+        # Forward stick in a steep bank or on the roll-in sank the jet hard,
+        # so the floor stays at zero there; on the roll-out a small push may
+        # start the descent.
+        min_pitch = FINAL_TURN_MIN_PITCH_COMMAND
+        if course_offset <= FINAL_TURN_ROLLOUT_PUSH_COURSE_DEG:
+            bank_abs_deg = abs(math.degrees(telemetry.bank_rad or 0.0))
+            min_pitch += (
+                FINAL_TURN_ROLLOUT_MIN_PITCH_COMMAND - FINAL_TURN_MIN_PITCH_COMMAND
+            ) * clamp(1.0 - bank_abs_deg / FINAL_TURN_ROLLOUT_PUSH_BANK_DEG, 0.0, 1.0)
         requested_pitch = clamp(
             (desired_vertical_speed - actual_vertical_speed)
             * FINAL_TURN_VERTICAL_SPEED_PITCH_GAIN
@@ -1783,12 +1807,12 @@ class LandingProfileExecutor:
             + bank_feedforward
             + self._final_turn_rate_integral * trim_bank_fraction
             + acceleration_correction,
-            FINAL_TURN_MIN_PITCH_COMMAND,
+            min_pitch,
             0.55,
         )
         requested_pitch = clamp(
             requested_pitch + aoa_correction,
-            FINAL_TURN_MIN_PITCH_COMMAND,
+            min_pitch,
             0.55,
         )
         if (
@@ -1824,7 +1848,7 @@ class LandingProfileExecutor:
         ):
             requested_pitch = min(requested_pitch, 0.08)
 
-        previous_pitch = max(base.pitch, FINAL_TURN_MIN_PITCH_COMMAND)
+        previous_pitch = max(base.pitch, min_pitch)
         if self._final_turn_pitch_command is not None:
             previous_pitch = self._final_turn_pitch_command
         slew_per_s = (
@@ -1880,13 +1904,26 @@ class LandingProfileExecutor:
         desired_vertical_speed = -ground_speed_mps * math.tan(
             math.radians(desired_descent_angle_deg)
         )
-        desired_vertical_speed = clamp(desired_vertical_speed, -10.5, -0.5)
+        desired_vertical_speed = clamp(
+            desired_vertical_speed, -FINAL_APPROACH_MAX_SINK_MPS, -0.5,
+        )
         actual_vertical_speed = telemetry.vertical_speed_mps or 0.0
+        # Gear down, the F-16 stick commands pitch rate, and the path follows
+        # pitch through two lags (FLCS ~0.8 s, lift ~2.4 s, fitted to the
+        # 2026-10-04 Al Dhafra finals). A vertical-speed loop alone then
+        # overshoots: a roll-out at +450 fpm met a full push and reached
+        # -2,380 fpm, past the envelope guard. Ask for a bounded change of
+        # vertical speed at a time, and damp the nose with its pitch rate.
+        desired_vertical_speed = max(
+            desired_vertical_speed,
+            actual_vertical_speed - FINAL_APPROACH_PUSH_ERROR_LIMIT_MPS,
+        )
         actual_path_angle = math.atan2(actual_vertical_speed, max(ground_speed_mps, 1.0))
         desired_path_angle = math.atan2(desired_vertical_speed, max(ground_speed_mps, 1.0))
         requested_pitch = clamp(
             (desired_vertical_speed - actual_vertical_speed) * 0.08
-            + (desired_path_angle - actual_path_angle) * 0.8,
+            + (desired_path_angle - actual_path_angle) * 0.8
+            - self.controller.pitch_rate_rps * FINAL_APPROACH_PITCH_RATE_DAMPING,
             -0.35,
             0.55,
         )

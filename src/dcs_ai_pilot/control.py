@@ -97,6 +97,11 @@ class FlightController:
         self._speed_pid.reset()
         self._vertical_pid.reset()
 
+    @property
+    def pitch_rate_rps(self) -> float:
+        """Filtered pitch-attitude rate from the last update, damped or not."""
+        return self._pitch_rate_rps
+
     def update(
         self,
         telemetry: Telemetry,
