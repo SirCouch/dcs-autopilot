@@ -668,7 +668,42 @@ class LandingProfileTests(unittest.TestCase):
         self.assertLess(maximum_deficit_ft, 90.0)
         self.assertLess(maximum_sink_fpm, 2800.0)
         self.assertEqual(profile.last_guidance.control_stage, "GO_AROUND")
-        self.assertIn("centerline error", profile.go_around_reason)
+        # The in-turn lateral check judges the predicted roll-out, so this
+        # plant's early 500-ft arrival is now caught by the heading criterion.
+        self.assertIn("unstable final at", profile.go_around_reason)
+
+    def test_in_turn_gate_judges_the_predicted_rollout_not_the_turn_itself(self) -> None:
+        """Live 2026-10-04 Al Dhafra: 287 m mid-turn at 499 ft, yet rolling out near centerline."""
+
+        runway = replace(RUNWAY, width_m=60.0, threshold_y_m=0.0)
+        for spacing_nm in (1.20, 1.31, 1.40):
+            with self.subTest(spacing_nm=spacing_nm):
+                profile = LandingProfileExecutor(runway)
+                profile._downwind_established = True
+                state = TrackAwareTurnSimState(
+                    heading_deg=180.0, bank_deg=0.0, agl_ft=1300.0, speed_kts=207.0,
+                    along_m=-1500, lateral_m=-spacing_nm * NM_M, aoa_deg=7.4,
+                    vertical_speed_fpm=0.0,
+                )
+                # Geometry only: hold the final-turn speed target (205 kt for an
+                # unknown weight); final deceleration is not modelled here.
+                state.held_speed_kts = 205.0
+                tracker = F16LTPhaseTracker(runway)
+                tracker.synchronize("DOWNWIND", 0.0)
+                near_300 = None
+                for sequence in range(2400):
+                    sample = state.telemetry(sequence)
+                    phase = tracker.update(sample, in_air=True)
+                    command = profile.update(sample, mission(phase), dt=0.05)
+                    self.assertIsNone(profile.go_around_reason)
+                    state.step(command, 0.05)
+                    if state.altitude_m / 0.3048 <= 320.0:
+                        near_300 = runway_geometry(runway, state.telemetry(sequence))
+                        break
+                assert near_300 is not None
+                # Through the 500-ft gate and lined up inside the 2-width limit
+                # that applies from 300 ft.
+                self.assertLess(abs(near_300.lateral_m), 2 * runway.width_m)
 
     def test_bounce_commands_go_around_in_offline_simulator(self) -> None:
         profile = LandingProfileExecutor(RUNWAY)

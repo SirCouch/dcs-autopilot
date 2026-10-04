@@ -67,8 +67,17 @@ def unstable_final_reason(
     runway_width_m: float, heading_error_deg: float | None,
     bank_deg: float | None, ias_kts: float | None,
     stabilized_reference_kts: float | None,
+    rollout_lateral_m: float | None = None,
 ) -> str | None:
-    """Evaluate without state changes, preserving original reason precedence."""
+    """Evaluate without state changes, preserving original reason precedence.
+
+    In the final turn's 300-500 ft band the jet may still be up to 35 degrees
+    from runway heading. An on-time turn is then still r(1 - cos 35) from
+    centerline, roughly 200 m at pattern speed, whatever the runway width.
+    When ``rollout_lateral_m`` is given, that band judges the predicted
+    roll-out offset (current offset less what the current turn will still
+    remove) instead of the instantaneous one. The limit itself is unchanged.
+    """
     missed = missed_intercept_reason(
         phase=phase, agl_ft=agl_ft, along_m=along_m,
         lateral_m=lateral_m, runway_width_m=runway_width_m,
@@ -78,12 +87,15 @@ def unstable_final_reason(
     limits = final_limits(phase, agl_ft, stabilized_reference_kts)
     if limits is None:
         return None
-    if abs(lateral_m) > limits.lateral_limit_widths * runway_width_m:
-        error_widths = abs(lateral_m) / runway_width_m
+    gate_lateral_m, label = lateral_m, "centerline error"
+    if limits.gate_id == "turn_300_to_500_ft" and rollout_lateral_m is not None:
+        gate_lateral_m, label = rollout_lateral_m, "predicted roll-out centerline error"
+    if abs(gate_lateral_m) > limits.lateral_limit_widths * runway_width_m:
+        error_widths = abs(gate_lateral_m) / runway_width_m
         return (
-            f"unstable final at {agl_ft:.0f} ft AGL: centerline error "
+            f"unstable final at {agl_ft:.0f} ft AGL: {label} "
             f"{error_widths:.2f} runway widths exceeds {limits.lateral_limit_widths:.0f} "
-            f"({abs(lateral_m):.0f} m on a {runway_width_m:.0f}-m runway)"
+            f"({abs(gate_lateral_m):.0f} m on a {runway_width_m:.0f}-m runway)"
         )
     heading_error = abs(heading_error_deg or 0.0)
     if heading_error > limits.heading_limit_deg:

@@ -1466,7 +1466,30 @@ class LandingProfileExecutor:
             lateral_m=geometry.lateral_m, runway_width_m=self.runway.width_m,
             heading_error_deg=heading_error, bank_deg=math.degrees(telemetry.bank_rad or 0.0),
             ias_kts=telemetry.ias_kts, stabilized_reference_kts=stabilized_reference,
+            rollout_lateral_m=self._predicted_rollout_lateral_m(telemetry, geometry, phase),
         )
+
+    def _predicted_rollout_lateral_m(
+        self, telemetry: Telemetry, geometry: RunwayGeometry, phase: str,
+    ) -> float | None:
+        """Centerline offset left when the current final turn rolls wings level.
+
+        The current turn radius (ground speed and bank) still removes
+        r(1 - cos remaining) of offset toward centerline. Positive is on the
+        pattern side, negative past centerline. None outside a banked final turn.
+        """
+
+        if phase not in {"PERCH", "FINAL_TURN"} or telemetry.bank_rad is None:
+            return None
+        bank = abs(telemetry.bank_rad)
+        ground_speed_kts = telemetry.ground_speed_kts or telemetry.ias_kts
+        remaining_deg = self._final_turn_course_offset_deg(telemetry)
+        if bank < math.radians(5.0) or ground_speed_kts is None or remaining_deg > 90.0:
+            return None
+        speed_mps = ground_speed_kts / MPS_TO_KNOTS
+        radius_m = speed_mps * speed_mps / (9.80665 * math.tan(bank))
+        remaining_m = radius_m * (1.0 - math.cos(math.radians(remaining_deg)))
+        return geometry.lateral_m * self.side - remaining_m
 
     def _go_around_command(
         self,

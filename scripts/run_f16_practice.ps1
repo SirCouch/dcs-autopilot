@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Confirmation,
     [string]$Airbase = '',
     [string]$Runway = '',
-    [ValidateSet('left', 'right')][string]$TrafficSide = 'left',
+    [ValidateSet('auto', 'left', 'right')][string]$TrafficSide = 'auto',
     [switch]$BreakOnly,
     [switch]$Qualify
 )

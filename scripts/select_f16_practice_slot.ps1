@@ -2,10 +2,11 @@
 # A second reset captures the selected unit for the existing guarded restore hook.
 param(
     [Parameter(Mandatory = $true)][int]$DcsProcessId,
-    [Parameter(Mandatory = $true)][ValidateRange(1, 9)][int]$Slot
+    [Parameter(Mandatory = $true)][ValidateRange(1, 9)][int]$Slot,
+    [string]$Mission = '93rd-F16-LT-PG-v1-20260807-230011.miz'
 )
 $ErrorActionPreference = 'Stop'
-$expectedMission = '93rd-F16-LT-PG-v1-20260807-230011.miz'
+$expectedMission = $Mission
 uv run python -c "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(('127.0.0.1',34390)); s.close()"
 if ($LASTEXITCODE -ne 0) { throw 'A controller owns the telemetry port.' }
 $before = uv run python -c "from dcs_ai_pilot.practice import PracticeClient; import json; print(json.dumps(PracticeClient().request()))"
