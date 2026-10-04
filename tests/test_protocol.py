@@ -1,13 +1,104 @@
 from __future__ import annotations
 
 import json
+import re
 import unittest
+from pathlib import Path
 
-from dcs_ai_pilot.models import AxisCommand
+from dcs_ai_pilot.config import RuntimeConfig
+from dcs_ai_pilot.models import (
+    REFUELING_RELEASE_OUTCOMES,
+    REFUELING_RELEASE_THROTTLE_FLOOR,
+    REFUELING_RELEASE_THROTTLE_STEP,
+    AxisCommand,
+)
 from dcs_ai_pilot.protocol import PacketError, encode_command, parse_telemetry
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_refueling_capability_and_ack_are_strict_and_optional(self) -> None:
+        base = {"source": "DCSAIPilot", "kind": "telemetry", "version": 2,
+                "sequence": 1, "model_time": 10, "control_ack": {"active": False}}
+        legacy = parse_telemetry(json.dumps(base).encode())
+        self.assertFalse(legacy.refueling_disconnect_supported)
+        self.assertFalse(legacy.control_ack.refueling_disconnect_applied)
+        packet = {**base, "refueling_disconnect_supported": True,
+                  "control_ack": {"active": True, "refueling_disconnect_applied": True}}
+        sample = parse_telemetry(json.dumps(packet).encode())
+        self.assertTrue(sample.refueling_disconnect_supported)
+        self.assertTrue(sample.control_ack.refueling_disconnect_applied)
+        for invalid in (1, "true", {}, []):
+            with self.subTest(invalid=invalid), self.assertRaises(PacketError):
+                parse_telemetry(json.dumps({
+                    **base, "refueling_disconnect_supported": invalid}).encode())
+            with self.subTest(invalid=invalid), self.assertRaises(PacketError):
+                parse_telemetry(json.dumps({**base, "control_ack": {
+                    "active": True, "refueling_disconnect_applied": invalid}}).encode())
+
+    def test_refueling_release_outcome_is_strict_and_matches_lua(self) -> None:
+        base = {"source": "DCSAIPilot", "kind": "telemetry", "version": 2,
+                "sequence": 1, "model_time": 10, "control_ack": {"active": False}}
+        self.assertIsNone(parse_telemetry(json.dumps(base).encode()).control_ack.refueling_release)
+        for outcome in sorted(REFUELING_RELEASE_OUTCOMES):
+            sample = parse_telemetry(json.dumps({**base, "control_ack": {
+                "active": False, "fault": "expired", "refueling_release": outcome}}).encode())
+            self.assertEqual(sample.control_ack.refueling_release, outcome)
+        for invalid in ("DISCONNECTED", "", 1, True, {}):
+            with self.subTest(invalid=invalid), self.assertRaises(PacketError):
+                parse_telemetry(json.dumps({**base, "control_ack": {
+                    "active": False, "refueling_release": invalid}}).encode())
+        # The bridge's outcome strings and thrust-release constants must agree.
+        source = (Path(__file__).parents[1] / "dcs" / "DCSAIPilotExport.lua").read_text(
+            encoding="utf-8")
+        release = source[source.index("local function releaseRefueling"):]
+        release = release[:release.index("\nend\n")]
+        emitted = set(re.findall(r'"([a-z_]+)"', release)) & {
+            "disconnected", "not_in_contact", "door_closed", "failed", "unavailable"}
+        self.assertEqual(emitted, REFUELING_RELEASE_OUTCOMES)
+        step = re.search(r"refuelingReleaseThrottleStep = ([0-9.]+)", source)
+        floor = re.search(r"refuelingReleaseThrottleFloor = ([0-9.]+)", source)
+        self.assertEqual(float(step.group(1)), REFUELING_RELEASE_THROTTLE_STEP)
+        self.assertEqual(float(floor.group(1)), REFUELING_RELEASE_THROTTLE_FLOOR)
+
+    def test_malformed_ack_fields_and_versions_raise_packet_error(self) -> None:
+        base = {
+            "source": "DCSAIPilot", "kind": "telemetry", "version": 2,
+            "sequence": 1, "model_time": 10.0,
+        }
+        for field in ("pitch", "roll", "rudder", "throttle"):
+            with self.subTest(field=field), self.assertRaises(PacketError):
+                parse_telemetry(json.dumps({
+                    **base, "control_ack": {"active": True, field: None}
+                }).encode())
+        for version in ([], {}, True, "2"):
+            with self.subTest(version=version), self.assertRaises(PacketError):
+                parse_telemetry(json.dumps({**base, "version": version}).encode())
+        with self.assertRaises(PacketError):
+            parse_telemetry(json.dumps({**base, "model_time": 10**400}).encode())
+
+    def test_bridge_fault_ack_is_parseable_without_applied_axes(self) -> None:
+        sample = parse_telemetry(json.dumps({
+            "source": "DCSAIPilot", "kind": "telemetry", "version": 2,
+            "sequence": 2, "model_time": 10.1,
+            "control_ack": {"active": False, "session": "aabb", "sequence": 1,
+                            "fault": "DCS actuator command failed"},
+        }).encode())
+        self.assertEqual(sample.control_ack.fault, "DCS actuator command failed")
+        self.assertFalse(sample.control_ack.active)
+
+    def test_command_and_configuration_enforce_short_finite_local_lifetime(self) -> None:
+        for expiry in (10.0, 9.0, 10.251, float("inf"), float("nan")):
+            with self.subTest(expiry=expiry), self.assertRaises(ValueError):
+                encode_command(
+                    AxisCommand(), session_id="abcd", sequence=1, model_time=10.0,
+                    expires_model_time=expiry, armed=True,
+                )
+        for ttl in (0.0, -1.0, 0.251, float("inf"), float("nan")):
+            with self.subTest(ttl=ttl), self.assertRaises(ValueError):
+                RuntimeConfig(command_ttl_s=ttl)
+        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+            RuntimeConfig(host="0.0.0.0")
+
     def test_full_telemetry_packet(self) -> None:
         packet = {
             "source": "DCSAIPilot",
@@ -95,6 +186,7 @@ class ProtocolTests(unittest.TestCase):
             ),
             session_id="0a1b",
             sequence=7,
+            model_time=12.5,
             expires_model_time=12.75,
             armed=True,
         ).decode()

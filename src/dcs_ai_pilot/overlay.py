@@ -21,20 +21,27 @@ def render_overlay(
 ) -> tuple[str, str, list[str]]:
     if payload is None or age_s > STALE_AFTER_S:
         return (
-            "CODEX CONTROL • OFFLINE",
+            "AI PILOT STATUS: OFFLINE",
             "#9aa0a6",
-            ["No fresh authority heartbeat", "Proof source: DCS Lua control bridge"],
+            [
+                "NO AI FLIGHT INPUTS CAN BE CONFIRMED",
+                "No fresh authority heartbeat",
+                "Proof source: DCS Lua control bridge",
+            ],
         )
 
     if payload.get("dcs_acknowledged") is True:
-        title = "CODEX CONTROL • DCS ACK"
+        title = "AI PILOT ACTIVE - FLYING THE AIRCRAFT"
         color = "#39ff88"
+        authority_line = "DCS CONFIRMED: AI FLIGHT INPUTS ARE BEING APPLIED"
     elif payload.get("armed") is True:
-        title = "CODEX CONTROL • WAITING FOR DCS ACK"
+        title = "AI PILOT ARMED - WAITING FOR DCS"
         color = "#ffd166"
+        authority_line = "ARMED, BUT DCS HAS NOT CONFIRMED AI INPUTS"
     else:
-        title = "CODEX CONTROL • DISARMED"
+        title = "AI PILOT DISARMED - YOU ARE FLYING"
         color = "#ff5c6c"
+        authority_line = "NO AI FLIGHT INPUTS ARE BEING APPLIED"
 
     telemetry = payload.get("telemetry")
     telemetry = telemetry if isinstance(telemetry, dict) else {}
@@ -51,10 +58,10 @@ def render_overlay(
 
     phase = profile.get("control_stage") or mission.get("phase") or "NO PROFILE"
     aircraft = payload.get("aircraft") or "NO AIRCRAFT"
-    lines = [f"{aircraft}  |  {phase}"]
+    lines = [authority_line, f"{aircraft}  |  {phase}"]
     lines.append(
-        "HDG {actual:05.1f}→{target:05.1f}   ALT {alt:,.0f}→{target_alt:,.0f}   "
-        "IAS {ias:.0f}→{target_ias:.0f}".format(
+        "HDG {actual:05.1f} > {target:05.1f}   ALT {alt:,.0f} > {target_alt:,.0f}   "
+        "IAS {ias:.0f} > {target_ias:.0f}".format(
             actual=finite_number(telemetry.get("heading_deg")),
             target=finite_number(directive.get("heading_deg")),
             alt=finite_number(telemetry.get("altitude_ft_msl")),
@@ -72,12 +79,16 @@ def render_overlay(
         )
     )
     sequence = ack.get("sequence")
-    sequence_text = "—" if sequence is None else str(sequence)
+    sequence_text = "--" if sequence is None else str(sequence)
     lines.append(
-        f"DCS ACK #{sequence_text}  •  session …{payload.get('session_suffix', '—')}  "
-        f"•  gear {command.get('gear_down')}  brake {bool(command.get('wheel_brake'))}"
+        f"DCS ACK #{sequence_text}  |  session ...{payload.get('session_suffix', '--')}  "
+        f"|  gear {command.get('gear_down')}  brake {bool(command.get('wheel_brake'))}"
     )
-    lines.append("Proof source: command applied inside DCS Lua bridge")
+    if payload.get("dcs_acknowledged") is not True:
+        reason = payload.get("last_error") or payload.get("last_disarm_reason")
+        if reason:
+            lines.append(f"Reason: {reason}")
+    lines.append("Authority proof: command applied inside the DCS Lua bridge")
     return title, color, lines
 
 
@@ -87,27 +98,36 @@ class AuthorityOverlay:
         self.root.title("DCS AI Pilot Authority")
         self.root.configure(bg="#0b0f14")
         self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", 0.92)
+        self.root.attributes("-alpha", 0.95)
         self.root.overrideredirect(True)
-        self.root.geometry("520x190+20+20")
+        self.root.geometry("650x230+24+24")
         self.root.bind("<Escape>", lambda _event: self.close())
         self.root.bind("<Button-3>", lambda _event: self.close())
 
-        self.title_label = tk.Label(
+        self.panel = tk.Frame(
             self.root,
-            text="CODEX CONTROL • OFFLINE",
+            bg="#0b0f14",
+            highlightbackground="#9aa0a6",
+            highlightcolor="#9aa0a6",
+            highlightthickness=4,
+        )
+        self.panel.pack(fill="both", expand=True)
+
+        self.title_label = tk.Label(
+            self.panel,
+            text="AI PILOT STATUS: OFFLINE",
             bg="#0b0f14",
             fg="#9aa0a6",
-            font=("Segoe UI", 16, "bold"),
+            font=("Segoe UI", 18, "bold"),
             anchor="w",
         )
         self.title_label.pack(fill="x", padx=14, pady=(10, 3))
         self.detail_label = tk.Label(
-            self.root,
+            self.panel,
             text="",
             bg="#0b0f14",
             fg="#eef3f8",
-            font=("Consolas", 10),
+            font=("Consolas", 10, "bold"),
             justify="left",
             anchor="nw",
         )
@@ -115,7 +135,7 @@ class AuthorityOverlay:
 
         self._drag_x = 0
         self._drag_y = 0
-        for widget in (self.root, self.title_label, self.detail_label):
+        for widget in (self.root, self.panel, self.title_label, self.detail_label):
             widget.bind("<ButtonPress-1>", self._drag_start)
             widget.bind("<B1-Motion>", self._drag_move)
 
@@ -124,6 +144,7 @@ class AuthorityOverlay:
         self.sock.setblocking(False)
         self.latest: dict[str, Any] | None = None
         self.received_at = 0.0
+        self.last_lifted_at = 0.0
         self._closed = False
 
     def _drag_start(self, event: tk.Event[tk.Misc]) -> None:
@@ -148,10 +169,27 @@ class AuthorityOverlay:
             except AuthorityPacketError:
                 continue
             self.received_at = time.monotonic()
-        age = float("inf") if self.received_at == 0.0 else time.monotonic() - self.received_at
+        now = time.monotonic()
+        age = float("inf") if self.received_at == 0.0 else now - self.received_at
         title, color, lines = render_overlay(self.latest, age_s=age)
-        self.title_label.configure(text=title, fg=color)
-        self.detail_label.configure(text="\n".join(lines))
+        background = {
+            "#39ff88": "#062a18",
+            "#ffd166": "#2b2308",
+            "#ff5c6c": "#2b0d12",
+            "#9aa0a6": "#11161d",
+        }.get(color, "#0b0f14")
+        self.root.configure(bg=background)
+        self.panel.configure(
+            bg=background,
+            highlightbackground=color,
+            highlightcolor=color,
+        )
+        self.title_label.configure(text=title, fg=color, bg=background)
+        self.detail_label.configure(text="\n".join(lines), bg=background)
+        if now - self.last_lifted_at >= 1.0:
+            self.root.attributes("-topmost", True)
+            self.root.lift()
+            self.last_lifted_at = now
         self.root.after(50, self.poll)
 
     def run(self) -> None:

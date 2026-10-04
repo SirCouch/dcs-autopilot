@@ -1,0 +1,67 @@
+{
+  "metrics": {
+    "aerobrake_pitch_deg": {"count": 13, "maximum": 15.4, "median": 12.5, "minimum": 11.6, "q25": 12.0, "q75": 12.7},
+    "break_entry_kcas": {"count": 13, "maximum": 426.0, "median": 353.0, "minimum": 324.0, "q25": 344.0, "q75": 393.0},
+    "break_peak_bank_deg": {"count": 13, "maximum": 85.0, "median": 75.6, "minimum": 71.3, "q25": 73.1, "q75": 80.3},
+    "break_peak_bank_speed_kcas": {"count": 13, "maximum": 413.0, "median": 328.0, "minimum": 301.0, "q25": 310.0, "q75": 392.0},
+    "downwind_airspeed_kcas": {"count": 13, "maximum": 225.0, "median": 209.0, "minimum": 188.0, "q25": 199.0, "q75": 212.0},
+    "downwind_altitude_ft": {"count": 13, "maximum": 1540.0, "median": 1467.0, "minimum": 1331.0, "q25": 1453.0, "q75": 1488.0},
+    "downwind_rollout_altitude_ft": {"count": 13, "maximum": 1543.0, "median": 1488.0, "minimum": 1449.0, "q25": 1460.0, "q75": 1513.0},
+    "downwind_rollout_speed_kcas": {"count": 13, "maximum": 239.0, "median": 218.0, "minimum": 205.0, "q25": 210.0, "q75": 224.0},
+    "downwind_spacing_nm": {"count": 13, "maximum": 1.33, "median": 1.19, "minimum": 1.02, "q25": 1.17, "q75": 1.26},
+    "final_mean_aoa_deg": {"count": 13, "maximum": 12.3, "median": 11.0, "minimum": 9.0, "q25": 10.4, "q75": 11.3},
+    "final_mean_glidepath_deg": {"count": 13, "maximum": 2.72, "median": 2.02, "minimum": 1.59, "q25": 1.8, "q75": 2.28},
+    "final_rollout_altitude_ft": {"count": 13, "maximum": 501.0, "median": 326.0, "minimum": 151.0, "q25": 274.0, "q75": 377.0},
+    "final_rollout_distance_nm": {"count": 13, "maximum": 1.68, "median": 1.09, "minimum": 0.65, "q25": 1.01, "q75": 1.37},
+    "final_rollout_glidepath_deg": {"count": 13, "maximum": 2.93, "median": 2.29, "minimum": 1.87, "q25": 2.02, "q75": 2.64},
+    "final_rollout_lineup_deg": {"count": 13, "maximum": 0.52, "median": -0.59, "minimum": -1.28, "q25": -0.6, "q75": -0.56},
+    "final_rollout_reference_kcas": {"count": 13, "maximum": 205.0, "median": 190.0, "minimum": 168.0, "q25": 176.0, "q75": 199.0},
+    "final_time_s": {"count": 13, "maximum": 41.9, "median": 25.2, "minimum": 15.9, "q25": 24.4, "q75": 30.3},
+    "final_turn_altitude_ft": {"count": 13, "maximum": 1008.0, "median": 860.0, "minimum": 675.0, "q25": 798.0, "q75": 918.0},
+    "final_turn_aoa_deg": {"count": 13, "maximum": 16.0, "median": 12.2, "minimum": 9.7, "q25": 11.6, "q75": 12.5},
+    "final_turn_bank_deg": {"count": 13, "maximum": 53.5, "median": 45.0, "minimum": 38.9, "q25": 44.0, "q75": 47.7},
+    "final_turn_start_deg_aft": {"count": 13, "maximum": 54.4, "median": 46.1, "minimum": 45.4, "q25": 45.8, "q75": 46.4},
+    "initial_airspeed_kcas": {"count": 13, "maximum": 503.0, "median": 407.0, "minimum": 325.0, "q25": 346.0, "q75": 429.0},
+    "initial_altitude_ft": {"count": 13, "maximum": 1647.0, "median": 1518.0, "minimum": 1466.0, "q25": 1497.0, "q75": 1548.0},
+    "initial_lateral_nm": {"count": 10, "maximum": 0.04, "median": 0.01, "minimum": 0.01, "q25": 0.01, "q75": 0.02},
+    "landing_weight_lb": {"count": 9, "maximum": 40156.0, "median": 31698.0, "minimum": 25979.0, "q25": 27390.0, "q75": 32438.0},
+    "nose_down_kcas": {"count": 13, "maximum": 129.0, "median": 115.0, "minimum": 96.0, "q25": 108.0, "q75": 120.0},
+    "touchdown_aoa_deg": {"count": 13, "maximum": 13.7, "median": 12.9, "minimum": 11.4, "q25": 12.1, "q75": 13.1},
+    "touchdown_bank_deg": {"count": 13, "maximum": 2.79, "median": 0.21, "minimum": -0.65, "q25": -0.21, "q75": 0.4},
+    "touchdown_centerline_ft": {"count": 13, "maximum": 9.9, "median": 3.4, "minimum": 1.3, "q25": 2.0, "q75": 4.2},
+    "touchdown_drift_kt": {"count": 13, "maximum": 0.26, "median": -0.2, "minimum": -0.98, "q25": -0.4, "q75": -0.11},
+    "touchdown_ft": {"count": 13, "maximum": 1781.0, "median": 1168.0, "minimum": 381.0, "q25": 919.0, "q75": 1353.0},
+    "touchdown_sink_fpm": {"count": 13, "maximum": 461.0, "median": 154.0, "minimum": 64.0, "q25": 125.0, "q75": 175.0},
+    "touchdown_speed_kcas": {"count": 13, "maximum": 162.0, "median": 152.0, "minimum": 143.0, "q25": 149.0, "q75": 160.0}
+  },
+  "pass_reports": {
+    "below_qualifying_score": 22,
+    "eligible": 38,
+    "excluded_by_identity": 4,
+    "qualified_for_reference": 13,
+    "total": 42,
+    "zero_score_or_safety_kill": 3
+  },
+  "policy": {
+    "authority": "F16LT v0.3.0 embedded grader and grading overlay",
+    "excluded_identity_markers": ["WAZE"],
+    "human_data_role": "secondary bounded calibration only",
+    "qualifying_score_minimum": 80.0,
+    "selection_order": "exclude source identity before statistics; then require final score"
+  },
+  "schema_version": 1,
+  "source": {
+    "pass_archive": "Passes-20260807.zip",
+    "pass_archive_sha256": "c72e53cd19b551e0dfd471b7122ea4b100e580ab148fcc286bbdbd94b007ad0f",
+    "tacview_archive": "Tacview-20260807-211659-DCS-Host-93rd-F16-LT-PG-v1.zip.acmi",
+    "tacview_archive_sha256": "1d7bc8bd60a196a1e5174376bca2392c58c624ce6b4bb885ace71eb7e2c077db"
+  },
+  "tacview_audit": {
+    "excluded_trajectory_objects": 19,
+    "excluded_transform_samples": 24676,
+    "included_pilot_count": 4,
+    "included_trajectory_objects": 29,
+    "included_transform_samples": 68373,
+    "total_f16_trajectory_objects": 48
+  }
+}

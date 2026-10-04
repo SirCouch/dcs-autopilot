@@ -6,9 +6,17 @@ local telemetryPackets = {}
 local commandSocket = nil
 local commands = {}
 local modelTime = 10.0
+local wallClock = 100.0
+local beforeDelay, afterDelay = 0, 0
+local upstreamCalls, timingRecords = 0, {}
+local clockUnavailable = false
 
 package.preload["socket"] = function()
     return {
+        gettime = function()
+            if clockUnavailable then error("mock wall clock unavailable") end
+            return wallClock
+        end,
         udp = function()
             local udp = {received = {}}
             function udp:settimeout(_value)
@@ -45,6 +53,9 @@ log = {
     INFO = 1,
     ERROR = 2,
     write = function(_channel, level, message)
+        if string.find(message, "DCS_AI_PILOT_EXPORT_TIMING|", 1, true) then
+            timingRecords[#timingRecords+1] = message
+        end
         if level == 2 then
             io.stderr:write(tostring(message), "\n")
         end
@@ -59,6 +70,16 @@ LoGetSelfData = function()
         Pitch = 0.05,
         Bank = -0.1,
     }
+end
+
+-- Existing callbacks must still run exactly once in their original order.
+LuaExportBeforeNextFrame = function()
+    upstreamCalls = upstreamCalls+1
+    wallClock = wallClock+beforeDelay
+end
+LuaExportAfterNextFrame = function()
+    upstreamCalls = upstreamCalls+1
+    wallClock = wallClock+afterDelay
 end
 LoGetVectorVelocity = function() return {x = 0, y = 1, z = 150} end
 LoGetAngularVelocity = function() return {x = 0.01, y = 0.02, z = 0.03} end
@@ -119,4 +140,317 @@ assert(#commands == 10, "expired command should release axes and wheel brake")
 assert(commands[10].identifier == 75, "wheel brake release missing")
 LuaExportStop()
 
-print("PASS DCS AI Pilot Export.lua mock")
+-- An expired/stopped command cannot regain authority after a clock reset.
+modelTime = 0.0
+LuaExportStart()
+local callsBefore = #commands
+LuaExportBeforeNextFrame()
+assert(not DCSAIPilotExport.wasApplying, "clock reset revived expired control")
+assert(#commands == callsBefore, "a retained command moved axes after restart")
+
+local function queue(session, sequence, expiry, armed, brake)
+    table.insert(commandSocket.received, string.format(
+        "DCSAI/2|%s|%d|%s|%d|0.2|-0.3|0.1|0.75|-1|%d",
+        session, sequence, tostring(expiry), armed and 1 or 0, brake and 1 or 0
+    ))
+end
+
+-- Shadow packets are read-only with respect to the aircraft controls.
+queue("aa00", 1, 0.25, false, false)
+LuaExportBeforeNextFrame()
+assert(#commands == callsBefore, "shadow mode released the human pilot's axes")
+
+for index, expiry in ipairs({"1e999", "-1e999", "1.0"}) do
+    queue("bb" .. tostring(index), 1, expiry, true, false)
+    LuaExportBeforeNextFrame()
+    assert(not DCSAIPilotExport.wasApplying, "accepted an invalid command lifetime")
+    assert(DCSAIPilotExport.command == nil, "retained an invalid command lifetime")
+end
+
+queue("cc01", 1, 0.25, true, true)
+LuaExportBeforeNextFrame()
+assert(DCSAIPilotExport.wasApplying, "fresh deliberate arm session should apply")
+local normalSetCommand = LoSetCommand
+LoSetCommand = function(identifier, value)
+    if identifier == 2002 then error("mock actuator fault") end
+    return normalSetCommand(identifier, value)
+end
+modelTime = 0.1
+LuaExportBeforeNextFrame()
+assert(not DCSAIPilotExport.wasApplying, "actuator fault did not disarm")
+assert(DCSAIPilotExport.command == nil, "actuator fault retained armed command")
+assert(DCSAIPilotExport.releasePending, "failed neutralization must be retried")
+assert(not DCSAIPilotExport.wheelBrakeApplied, "actuator fault left wheel brakes applied")
+LuaExportAfterNextFrame()
+assert(string.find(telemetryPackets[#telemetryPackets], '"fault":', 1, true),
+    "DCS fault was not acknowledged to Python")
+
+LoSetCommand = normalSetCommand
+modelTime = 0.15
+queue("cc01", 2, 0.4, true, true)
+LuaExportBeforeNextFrame()
+assert(not DCSAIPilotExport.releasePending, "neutralization retry did not finish")
+assert(not DCSAIPilotExport.wasApplying, "faulted session automatically rearmed")
+queue("dd02", 1, 0.4, true, true)
+LuaExportBeforeNextFrame()
+assert(DCSAIPilotExport.wasApplying, "new authorized session could not recover")
+
+modelTime = 0.41
+LuaExportBeforeNextFrame()
+assert(DCSAIPilotExport.command == nil, "expiry must discard the command")
+assert(not DCSAIPilotExport.wheelBrakeApplied, "expiry must release wheel brakes")
+queue("dd02", 2, 0.65, true, false)
+LuaExportBeforeNextFrame()
+assert(not DCSAIPilotExport.wasApplying, "expired session automatically rearmed")
+
+queue("ee03", 1, 0.65, true, false)
+LuaExportBeforeNextFrame()
+assert(DCSAIPilotExport.wasApplying)
+modelTime = 0.0
+LuaExportBeforeNextFrame()
+assert(not DCSAIPilotExport.wasApplying, "backwards model time retained live authority")
+assert(DCSAIPilotExport.command == nil)
+queue("ee03", 2, 0.25, true, false)
+LuaExportBeforeNextFrame()
+assert(not DCSAIPilotExport.wasApplying, "reset session accepted queued control")
+queue("ff04", 1, 0.25, true, false)
+LuaExportBeforeNextFrame()
+assert(DCSAIPilotExport.wasApplying)
+queue("ff04", 2, 0.25, false, false)
+LuaExportBeforeNextFrame()
+queue("ff04", 3, 0.25, true, false)
+LuaExportBeforeNextFrame()
+assert(not DCSAIPilotExport.wasApplying, "disarmed session accepted delayed armed packets")
+
+-- V3 adds only the dedicated F-16 AIR REFUEL close action. It must retain the
+-- same short expiry, shadow behavior, session retirement and fault latch.
+local cockpitActions, contact, door, failDisconnect = {}, 1, 1, false
+GetDevice = function(device)
+    if device == 0 then return {get_argument_value=function(_, index)
+        if index == 555 then return door end
+        if index == 114 then return contact end
+    end} end
+    assert(device == 4, "disconnect must use the dedicated fuel device")
+    return {performClickableAction=function(_, command, value)
+        assert(command == 3008 and value == 0, "disconnect action must only close AIR REFUEL")
+        if failDisconnect then error("mock disconnect actuator failure") end
+        cockpitActions[#cockpitActions+1] = command
+        door = 0
+    end}
+end
+local function queueRefuel(session, sequence, expiry, armed, intent, gear, brake)
+    table.insert(commandSocket.received, string.format(
+        "DCSAI/3|%s|%d|%s|%d|0.2|-0.3|0.1|0.75|%d|%d|%s",
+        session, sequence, tostring(expiry), armed and 1 or 0, gear or -1,
+        brake or 0, tostring(intent)
+    ))
+end
+for _, intent in ipairs({"2", "-1", "true", "", "0|1"}) do
+    queueRefuel("fa00", 1, .25, true, intent)
+    LuaExportBeforeNextFrame()
+    assert(not DCSAIPilotExport.wasApplying, "malformed V3 intent was accepted")
+end
+queueRefuel("fa00", 1, .25, true, 0, 1, 0)
+LuaExportBeforeNextFrame()
+assert(not DCSAIPilotExport.wasApplying, "refueling accepted gear intent")
+queueRefuel("fa00", 1, .25, true, 1, -1, 1)
+LuaExportBeforeNextFrame()
+assert(not DCSAIPilotExport.wasApplying, "refueling accepted wheel brakes")
+queueRefuel("fa01", 1, .25, false, 1)
+LuaExportBeforeNextFrame()
+queueRefuel("fa02", 1, 0, true, 1)
+LuaExportBeforeNextFrame()
+assert(#cockpitActions == 0, "shadow or expired intent acted on refueling switch")
+queueRefuel("fa03", 1, .25, true, 1)
+LuaExportBeforeNextFrame()
+assert(#cockpitActions == 1 and DCSAIPilotExport.wasApplying)
+modelTime = .06
+queueRefuel("fa03", 2, .25, true, 1)
+LuaExportBeforeNextFrame()
+LuaExportAfterNextFrame()
+assert(#cockpitActions == 1, "continuous disconnect intent repeated the cockpit action")
+assert(string.find(telemetryPackets[#telemetryPackets], '"refueling_disconnect_applied":true', 1, true))
+assert(string.find(telemetryPackets[#telemetryPackets], '"refueling_disconnect_supported":true', 1, true))
+modelTime = .3
+LuaExportBeforeNextFrame()
+assert(not DCSAIPilotExport.wasApplying and not DCSAIPilotExport.refuelingDisconnectApplied)
+door, failDisconnect = 1, true
+queueRefuel("fa04", 1, .55, true, 1)
+LuaExportBeforeNextFrame()
+assert(not DCSAIPilotExport.wasApplying and DCSAIPilotExport.faultReason,
+       "disconnect actuator failure must latch disarmed")
+failDisconnect = false
+queueRefuel("fa04", 2, .55, true, 1)
+LuaExportBeforeNextFrame()
+assert(#cockpitActions == 1, "faulted disconnect session rearmed")
+-- Outside the envelope the receiver is still disconnected (staying attached is
+-- the worse outcome), but authority ends: the axes are released and latched.
+LoGetAircraftDrawArgumentValue = function(index) return index == 5 and .2 or 0 end
+queueRefuel("fa05", 1, .55, true, 1)
+LuaExportBeforeNextFrame()
+assert(#cockpitActions == 2 and door == 0, "out-of-envelope contact was not disconnected")
+assert(not DCSAIPilotExport.wasApplying and DCSAIPilotExport.faultReason
+       and string.find(DCSAIPilotExport.faultReason, "outside envelope", 1, true),
+       "partial gear extension must end disconnect control")
+LoGetAircraftDrawArgumentValue = function() return 0 end
+contact, door = 0, 1
+queueRefuel("fa06", 1, .55, true, 1)
+LuaExportBeforeNextFrame()
+assert(#cockpitActions == 2 and DCSAIPilotExport.wasApplying,
+       "natural disconnect must not operate the refueling switch")
+
+-- Any refueling release while engaged is a breakaway: disconnect, ease thrust.
+local releaseRecords = {}
+local priorLogWrite = log.write
+log.write = function(channel, level, message)
+    if string.find(message, "DCS_AI_PILOT_REFUEL_RELEASE|", 1, true) then
+        releaseRecords[#releaseRecords+1] = message
+    end
+    return priorLogWrite(channel, level, message)
+end
+local function lastThrottle(from)
+    local value = nil
+    for index = from+1, #commands do
+        if commands[index].identifier == 2004 then value = commands[index].value end
+    end
+    return value
+end
+local function ackField(field)
+    LuaExportAfterNextFrame()
+    return string.match(telemetryPackets[#telemetryPackets], '"' .. field .. '":("?[%w_%.%-]*"?)')
+end
+
+-- (a) Command expiry during contact without any disconnect intent.
+contact, door, modelTime = 1, 1, 1.0
+queueRefuel("fb01", 1, 1.2, true, 0)
+LuaExportBeforeNextFrame()
+assert(DCSAIPilotExport.wasApplying and #cockpitActions == 2)
+local beforeRelease = #commands
+modelTime = 1.3
+LuaExportBeforeNextFrame()
+assert(#cockpitActions == 3 and door == 0, "expiry in contact left the receiver attached")
+local eased = lastThrottle(beforeRelease)
+assert(eased and math.abs(eased - (1.0 - 2.0 * 0.55)) < 1e-9,
+       "refueling release did not ease thrust from 0.75 to 0.55")
+assert(ackField("refueling_release") == '"disconnected"', telemetryPackets[#telemetryPackets])
+assert(string.find(releaseRecords[#releaseRecords], '"disconnect":"disconnected"', 1, true))
+
+-- (b) Python-initiated disarm packet in the same session while engaged.
+contact, door, modelTime = 1, 1, 2.0
+queueRefuel("fb02", 1, 2.2, true, 0)
+LuaExportBeforeNextFrame()
+queueRefuel("fb02", 2, 2.2, false, 0)
+LuaExportBeforeNextFrame()
+assert(#cockpitActions == 4 and not DCSAIPilotExport.wasApplying,
+       "a Python disarm in contact left the receiver attached")
+assert(not DCSAIPilotExport.faultReason, "a requested disarm is not a bridge fault")
+
+-- (c) Excess bank with a disconnect request still disconnects, then latches.
+contact, door, modelTime = 1, 1, 3.0
+local normalSelfData = LoGetSelfData
+LoGetSelfData = function()
+    local own = normalSelfData()
+    own.Bank = math.rad(50)
+    return own
+end
+queueRefuel("fb03", 1, 3.2, true, 1)
+LuaExportBeforeNextFrame()
+assert(#cockpitActions == 5 and not DCSAIPilotExport.wasApplying,
+       "excess bank prevented disconnect or retained control")
+-- (d) Out of envelope without contact: no cockpit action, still latched.
+contact, door, modelTime = 0, 1, 3.5
+queueRefuel("fb04", 1, 3.7, true, 1)
+LuaExportBeforeNextFrame()
+assert(#cockpitActions == 5 and not DCSAIPilotExport.wasApplying
+       and DCSAIPilotExport.faultReason, "out-of-envelope disconnect request kept control")
+assert(string.find(releaseRecords[#releaseRecords], '"disconnect":"not_in_contact"', 1, true))
+LoGetSelfData = normalSelfData
+
+-- (e) Low applied thrust is never increased by the release.
+contact, door, modelTime = 0, 1, 4.0
+table.insert(commandSocket.received, "DCSAI/3|fb05|1|4.2|1|0|0|0|0.1|-1|0|0")
+LuaExportBeforeNextFrame()
+beforeRelease = #commands
+modelTime = 4.3
+LuaExportBeforeNextFrame()
+eased = lastThrottle(beforeRelease)
+assert(eased and math.abs(eased - (1.0 - 2.0 * 0.1)) < 1e-9, "release increased low thrust")
+
+-- (f) Shadow refueling packets never acted: no release actions.
+local beforeShadow, recordsBeforeShadow = #commands, #releaseRecords
+contact, door, modelTime = 1, 1, 5.0
+queueRefuel("fb06", 1, 5.2, false, 1)
+LuaExportBeforeNextFrame()
+assert(#commands == beforeShadow and #cockpitActions == 5
+       and #releaseRecords == recordsBeforeShadow, "shadow refueling packet acted on release")
+
+-- (g) Landing (V2) release is unchanged: no thrust or refueling-switch action.
+modelTime = 6.0
+queue("fb07", 1, 6.2, true, false)
+LuaExportBeforeNextFrame()
+local beforeLanding = #commands
+modelTime = 6.3
+LuaExportBeforeNextFrame()
+assert(lastThrottle(beforeLanding) == nil and #cockpitActions == 5
+       and #releaseRecords == recordsBeforeShadow,
+       "landing release changed thrust or the refueling switch")
+log.write = priorLogWrite
+LuaExportStop()
+
+-- Diagnose an upstream stall separately from a gap between native callbacks.
+-- These measurements cannot apply controls, acknowledge authority or relax TTL.
+modelTime, wallClock = 0, 100
+LuaExportStart()
+local priorCommands, priorCallbacks, priorTiming = #commands, upstreamCalls, #timingRecords
+LuaExportBeforeNextFrame()
+LuaExportAfterNextFrame()
+modelTime, wallClock, beforeDelay, afterDelay = .2, 100.4, .08, .02
+LuaExportBeforeNextFrame()
+LuaExportAfterNextFrame()
+assert(#commands == priorCommands, "timing diagnostics moved disarmed axes")
+assert(upstreamCalls == priorCallbacks+4, "timing changed callback chaining")
+assert(#timingRecords == priorTiming+1, "native timing evidence was not emitted")
+local timing = timingRecords[#timingRecords]
+for _, field in ipairs({
+    '"schema":"DCSAI_EXPORT_TIMING/1"', '"clock":"socket.gettime"',
+    '"frames":2', '"frame_gap_s":0.400000', '"frame_model_gap_s":0.200000',
+    '"frame_work_s":0.100000', '"between_callbacks_s":0.000000',
+    '"previous_before_s":0.080000', '"previous_after_s":0.020000',
+    '"pilot_before_s":0.000000', '"pilot_after_s":0.000000', '"control_active":false',
+}) do assert(string.find(timing, field, 1, true), timing) end
+
+-- A missing diagnostic clock must leave telemetry and old callbacks working.
+clockUnavailable = true
+modelTime, beforeDelay, afterDelay = .3, 0, 0
+priorCallbacks = upstreamCalls
+local priorPackets = #telemetryPackets
+LuaExportBeforeNextFrame()
+LuaExportAfterNextFrame()
+assert(upstreamCalls == priorCallbacks+2 and #telemetryPackets == priorPackets+1)
+assert(#commands == priorCommands and #timingRecords == priorTiming+1)
+clockUnavailable = false
+wallClock, modelTime = 90, .4
+LuaExportBeforeNextFrame()
+LuaExportAfterNextFrame()
+assert(#timingRecords == priorTiming+1, "wall clock reset emitted a spurious gap")
+-- A stall inside the native frame must be recorded before the next Before call.
+-- A fault-driven pause can stop that next callback from ever occurring.
+wallClock, modelTime = 90.01, .41
+LuaExportBeforeNextFrame()
+wallClock = wallClock+.2
+LuaExportAfterNextFrame()
+assert(#timingRecords == priorTiming+2, "native frame stall was lost until a later callback")
+timing = timingRecords[#timingRecords]
+assert(string.find(timing, '"frame_work_s":0.200000', 1, true), timing)
+assert(string.find(timing, '"between_callbacks_s":0.200000', 1, true), timing)
+assert(#commands == priorCommands, "native timing measurement acquired authority")
+wallClock, modelTime = 90.22, .42
+LuaExportBeforeNextFrame()
+LuaExportAfterNextFrame()
+wallClock = 190.22 -- Already paused for 100 seconds before mission exit.
+LuaExportStop()
+timing = timingRecords[#timingRecords]
+assert(string.find(timing, '"frame_work_s":0.000000', 1, true),
+    "mission exit counted the preceding pause as native frame work: " .. timing)
+
+print("PASS DCS AI Pilot Export.lua mock, expiry, reset, actuator-fault and timing regressions")

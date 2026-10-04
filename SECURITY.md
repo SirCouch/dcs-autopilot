@@ -18,6 +18,14 @@
 - The authority overlay claims active control only when telemetry contains a
   still-active DCS-side acknowledgement for the same random session. It times
   out rather than preserving a stale claim.
+- Practice reset/pause/resume uses a separate localhost-only UDP hook on `34393`.
+  It refuses multiplayer and track playback, accepts only the current mission,
+  and consumes a one-second, socket-bound status ticket before a mutation. The
+  shared Python session disarms and clears prepared profiles before each action;
+  reset returns paused and never carries arming authorization into another run.
+  Resume after a reset restores only the saved F-16 slot in that same mission.
+  It waits for actual cockpit presence and pauses on a bounded restoration
+  timeout; accepting a spawn request does not count as a successful resume.
 
 Do not report an API key in an issue or commit it to the repository. Revoke a
 key immediately if it is exposed. Test code changes offline, then in DCS shadow

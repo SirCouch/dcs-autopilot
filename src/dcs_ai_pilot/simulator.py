@@ -28,11 +28,12 @@ class SimState:
             sequence=sequence,
             model_time=self.time_s,
             aircraft="F-16C_50 (simulated)",
-            position_m=Vec3(self.east_m, self.altitude_m, self.north_m),
+            # Match DCS exactly: world X is north and world Z is east.
+            position_m=Vec3(self.north_m, self.altitude_m, self.east_m),
             velocity_mps=Vec3(
-                self.speed_mps * math.sin(self.heading_rad),
-                self.vertical_speed_mps,
                 self.speed_mps * math.cos(self.heading_rad),
+                self.vertical_speed_mps,
+                self.speed_mps * math.sin(self.heading_rad),
             ),
             angular_velocity_rps=Vec3(self.roll_rate_rps, 0.0, self.pitch_rate_rps),
             heading_rad=self.heading_rad,
@@ -73,8 +74,8 @@ class SimState:
         heading_rate = 9.80665 * math.tan(self.bank_rad) / (self.speed_mps * safe_cos)
         self.heading_rad = wrap_radians(self.heading_rad + heading_rate * dt)
         horizontal_speed = self.speed_mps * math.cos(self.pitch_rad)
-        self.east_m += horizontal_speed * math.sin(self.heading_rad) * dt
         self.north_m += horizontal_speed * math.cos(self.heading_rad) * dt
+        self.east_m += horizontal_speed * math.sin(self.heading_rad) * dt
         self.time_s += dt
 
 

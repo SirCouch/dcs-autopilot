@@ -27,10 +27,12 @@ class ControllerConfig:
     max_roll_command: float = 0.18
     max_climb_mps: float = 10.0
     max_descent_mps: float = 7.0
+    heading_bank_gain: float = 0.8
     roll_gain: float = 0.75
     roll_rate_damping: float = 0.35
     vertical_speed_gain: float = 0.055
     pitch_gain: float = 1.2
+    pitch_rate_damping: float = 0.0
     throttle_trim: float = 0.62
     throttle_speed_gain: float = 0.012
     pitch_slew_per_s: float = 0.9
@@ -48,9 +50,13 @@ class FlightController:
         self.config = config or ControllerConfig()
         self.safety = safety or SafetyGate()
         self._previous = AxisCommand(throttle=self.config.throttle_trim)
+        self._previous_pitch_rad: float | None = None
+        self._pitch_rate_rps = 0.0
 
     def reset(self) -> None:
         self._previous = AxisCommand(throttle=self.config.throttle_trim)
+        self._previous_pitch_rad = None
+        self._pitch_rate_rps = 0.0
 
     def update(
         self,
@@ -59,6 +65,7 @@ class FlightController:
         *,
         dt: float,
         max_bank_deg: float | None = None,
+        heading_bank_gain: float | None = None,
     ) -> AxisCommand:
         if not telemetry.controllable:
             raise ValueError("complete occupied-aircraft telemetry is required")
@@ -72,10 +79,18 @@ class FlightController:
         assert telemetry.ias_mps is not None
         assert telemetry.vertical_speed_mps is not None
 
+        if self._previous_pitch_rad is not None:
+            pitch_rate = wrap_radians(telemetry.pitch_rad - self._previous_pitch_rad) / dt
+            self._pitch_rate_rps += dt / (0.25 + dt) * (pitch_rate - self._pitch_rate_rps)
+        self._previous_pitch_rad = telemetry.pitch_rad
+
         heading_error = wrap_radians(math.radians(directive.heading_deg) - telemetry.heading_rad)
         bank_limit = self.config.max_bank_deg if max_bank_deg is None else max_bank_deg
+        bank_gain = self.config.heading_bank_gain
+        if heading_bank_gain is not None:
+            bank_gain = heading_bank_gain
         desired_bank = clamp(
-            heading_error * 0.8,
+            heading_error * bank_gain,
             -math.radians(bank_limit),
             math.radians(bank_limit),
         )
@@ -98,12 +113,31 @@ class FlightController:
         speed_for_path = max(50.0, telemetry.tas_mps or telemetry.ias_mps)
         desired_path_angle = math.asin(clamp(desired_vertical_speed / speed_for_path, -0.25, 0.25))
         vertical_speed_error = desired_vertical_speed - telemetry.vertical_speed_mps
+        if telemetry.velocity_mps is not None:
+            horizontal_speed = math.hypot(
+                telemetry.velocity_mps.x,
+                telemetry.velocity_mps.z,
+            )
+        else:
+            horizontal_speed = math.sqrt(
+                max(speed_for_path * speed_for_path - telemetry.vertical_speed_mps**2, 1.0)
+            )
+        actual_path_angle = math.atan2(
+            telemetry.vertical_speed_mps,
+            max(horizontal_speed, 1.0),
+        )
         bank_feedforward = self.config.bank_pitch_feedforward * (
             1.0 / max(math.cos(abs(telemetry.bank_rad)), 0.35) - 1.0
         )
         pitch = clamp(
             vertical_speed_error * self.config.vertical_speed_gain
-            + (desired_path_angle - telemetry.pitch_rad) * self.config.pitch_gain
+            # Pitch attitude is not flight-path angle.  On the gear-down F-16
+            # the live pass held roughly 6.4 degrees nose-up at only +42 fpm;
+            # treating that attitude as a climb cancelled the correction for
+            # a 300-ft altitude deficit.  Close the altitude loop around the
+            # inertial flight path and leave AoA/attitude to the aircraft FLCS.
+            + (desired_path_angle - actual_path_angle) * self.config.pitch_gain
+            - self._pitch_rate_rps * self.config.pitch_rate_damping
             + bank_feedforward,
             -1.0,
             1.0,

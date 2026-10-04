@@ -60,6 +60,19 @@ class ControlAck:
     throttle: float = 0.0
     gear_down: bool | None = None
     wheel_brake: bool = False
+    fault: str | None = None
+    refueling_disconnect_applied: bool = False
+    # Outcome of the bridge's breakaway release after refueling authority ended:
+    # "disconnected", "not_in_contact", "door_closed", "failed" or "unavailable".
+    refueling_release: str | None = None
+
+
+REFUELING_RELEASE_OUTCOMES = frozenset(
+    {"disconnected", "not_in_contact", "door_closed", "failed", "unavailable"}
+)
+# Must match DCSAIPilotExport.lua refuelingReleaseThrottleStep/Floor.
+REFUELING_RELEASE_THROTTLE_STEP = 0.20
+REFUELING_RELEASE_THROTTLE_FLOOR = 0.15
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +97,7 @@ class Telemetry:
     gear_right: float | None = None
     gear_left: float | None = None
     control_ack: ControlAck | None = None
+    refueling_disconnect_supported: bool = False
 
     @property
     def occupied(self) -> bool:

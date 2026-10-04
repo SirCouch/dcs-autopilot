@@ -45,8 +45,9 @@ class AuthorityTests(unittest.TestCase):
         )
         self.assertTrue(matching["dcs_acknowledged"])
         title, color, lines = render_overlay(matching, age_s=0.1)
-        self.assertIn("DCS ACK", title)
+        self.assertIn("ACTIVE", title)
         self.assertEqual(color, "#39ff88")
+        self.assertTrue(any("AI FLIGHT INPUTS ARE BEING APPLIED" in line for line in lines))
         self.assertTrue(any("DCS ACK #8" in line for line in lines))
 
         wrong_session = self.packet(ControlAck(active=True, session="deadbeef", sequence=9))
@@ -54,6 +55,12 @@ class AuthorityTests(unittest.TestCase):
         title, color, _lines = render_overlay(wrong_session, age_s=0.1)
         self.assertIn("WAITING", title)
         self.assertEqual(color, "#ffd166")
+
+        disarmed = self.packet(None, armed=False)
+        title, color, lines = render_overlay(disarmed, age_s=0.1)
+        self.assertIn("YOU ARE FLYING", title)
+        self.assertEqual(color, "#ff5c6c")
+        self.assertTrue(any("NO AI FLIGHT INPUTS" in line for line in lines))
 
     def test_overlay_times_out_instead_of_preserving_a_stale_claim(self) -> None:
         payload = self.packet(ControlAck(active=True, session="001122aabbcc", sequence=8))

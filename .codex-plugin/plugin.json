@@ -1,21 +1,22 @@
 {
   "name": "dcs-ai-pilot",
   "version": "0.3.0",
-  "description": "Let Codex read DCS telemetry and fly a guarded virtual F-16.",
+  "description": "Let Codex read DCS telemetry and fly a guarded map-aware virtual F-16.",
   "author": {
     "name": "Zachary Kemp"
   },
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "DCS AI Pilot",
-    "shortDescription": "Let Codex fly a guarded DCS F-16.",
-    "longDescription": "Adds local tools for Codex to read DCS telemetry, fly bounded F-16 directives, execute the 93rd overhead landing trainer, and prove DCS-acknowledged control.",
+    "shortDescription": "Guarded F-16 flight and airport landing.",
+    "longDescription": "Adds local tools for Codex to read DCS telemetry, fly bounded F-16 directives, select and start a recovery to a live DCS runway with one authorized action, execute the overhead pattern, and prove DCS-acknowledged control without changing a mission file.",
     "developerName": "Zachary Kemp",
     "category": "Productivity",
     "capabilities": ["Interactive", "Write"],
     "defaultPrompt": [
       "Show me the current DCS flight status.",
       "Hold the current heading, altitude, and airspeed.",
+      "Prepare an overhead recovery to the nearest live DCS runway.",
       "Prepare the 93rd F-16 landing profile.",
       "Disarm the DCS flight controller."
     ]

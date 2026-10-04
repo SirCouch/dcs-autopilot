@@ -1,0 +1,80 @@
+{
+  "model": "jev-1.13.0",
+  "state": {
+    "example_only": true,
+    "purpose": "Offline DCS approach diagnostics; outputs are observations only.",
+    "schema_version": "approach-facts-draft-1",
+    "rubric_version": "diagnostics-draft-1",
+    "context": {
+      "aircraft": "F-16C_50",
+      "control_stage": "FINAL",
+      "active_gate": "above_300_through_500_ft_agl",
+      "history_quality": "complete_contiguous_same_phase",
+      "hard_guard_status": "no_current_violation"
+    },
+    "alignment": {
+      "evidence_complete": true,
+      "lateral_margin_status": "inside_current_limit",
+      "absolute_lateral_error_trend": "persistently_increasing",
+      "heading_error_trend": "improving",
+      "ground_track_error_trend": "persistently_diverging",
+      "linear_projection_to_next_gate": "outside_lateral_limit",
+      "projection_caveat": "Assumes recent motion persists; future correction is unknown."
+    },
+    "energy": {
+      "evidence_complete": true,
+      "speed_relative_to_controller_target": "near_target",
+      "speed_error_trend": "stable",
+      "speed_target_trend": "stable"
+    },
+    "descent": {
+      "evidence_complete": true,
+      "height_relative_to_guidance": "near_guidance",
+      "vertical_path_error_trend": "stable",
+      "descent_relative_to_phase_reference": "within_reference"
+    },
+    "configuration": {
+      "gear_matches_required_state": true,
+      "contact_state": "airborne"
+    }
+  },
+  "questions": {
+    "alignment_concern": {
+      "type": "score",
+      "instructions": {
+        "question": "How concerning is the lateral alignment pattern described in `alignment` for the supplied approach phase?",
+        "context": "Use `context.control_stage` and the supplied named evidence. The evidence was computed in Python.",
+        "scope": "Judge lateral alignment only. A projection is conditional evidence, not a guaranteed event. Do not predict controller transitions or recommend actuator commands."
+      },
+      "criteria": [
+        "Runway alignment remains established: lateral displacement and ground-track evidence are stable near the supplied desired path.",
+        "Runway alignment is not established, but correction is visible: displacement remains while the supplied lateral and ground-track trends predominantly converge toward the desired path.",
+        "Runway alignment is not establishing: supplied lateral displacement and ground-track evidence show sustained divergence or repeated departure without sustained recovery."
+      ]
+    },
+    "energy_concern": {
+      "type": "score",
+      "instructions": {
+        "question": "How concerning is the airspeed tracking pattern described in `energy`?",
+        "scope": "Judge airspeed relative to the supplied controller target only. Use the named evidence; do not invent a target, calculate a limit, or judge lateral alignment."
+      },
+      "criteria": [
+        "Airspeed remains established near the controller target with stable target-relative error.",
+        "Airspeed is displaced from the controller target, but the supplied target-relative trend shows sustained recovery toward it.",
+        "Airspeed persistently departs from the controller target or repeatedly departs without sustained recovery."
+      ]
+    },
+    "descent_concern": {
+      "type": "score",
+      "instructions": {
+        "question": "How concerning is the vertical path tracking pattern described in `descent`?",
+        "scope": "Judge vertical path tracking only, against the supplied guidance and phase reference. Do not infer a universal sink limit or judge airspeed tracking."
+      },
+      "criteria": [
+        "The vertical path remains established near guidance, and the descent pattern fits its supplied phase reference.",
+        "The vertical path is displaced from guidance, but the supplied path-error and descent evidence show sustained recovery toward it.",
+        "The vertical path persistently departs from guidance or repeatedly departs without sustained recovery."
+      ]
+    }
+  }
+}

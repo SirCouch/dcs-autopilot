@@ -35,13 +35,38 @@ class FakeSession:
         self.calls.append(("prepare_landing", traffic_side))
         return {"landing_profile": {"prepared": True, "traffic_side": traffic_side}}
 
+    def prepare_overhead_recovery(self, airbase, runway_designator, traffic_side):
+        self.calls.append(
+            ("prepare_recovery", airbase, runway_designator, traffic_side)
+        )
+        return {
+            "overhead_recovery": {
+                "prepared": True,
+                "airbase": airbase,
+                "runway": runway_designator,
+                "traffic_side": traffic_side,
+            }
+        }
+
     def cancel_landing_profile(self, reason):
         self.calls.append(("cancel_landing", reason))
         return {"landing_profile": None, "armed": False}
 
+    def land_at_airport(self, confirmation, airbase, runway_designator, traffic_side):
+        self.calls.append(("land", confirmation, airbase, runway_designator, traffic_side))
+        return {"armed": True}
+
     def arm(self, confirmation):
         self.calls.append(("arm", confirmation))
         return {"armed": True}
+
+    def prepare_refueling_profile(self, tanker_id, log_path, **options):
+        self.calls.append(("prepare_refueling", tanker_id, log_path, options))
+        return {"refueling_profile": {"prepared": True}, "armed": False}
+
+    def cancel_refueling_profile(self, reason):
+        self.calls.append(("cancel_refueling", reason))
+        return {"refueling_profile": None, "armed": False}
 
     def disarm(self, reason):
         self.calls.append(("disarm", reason))
@@ -63,17 +88,33 @@ class MCPServerTests(unittest.TestCase):
             set(by_name),
             {
                 "get_flight_status",
+                "get_practice_status",
+                "control_practice_mission",
                 "set_flight_directive",
                 "hold_current_flight",
                 "prepare_93rd_landing_profile",
+                "prepare_overhead_recovery",
+                "land_at_airport",
                 "cancel_landing_profile",
+                "prepare_refueling_profile",
+                "cancel_refueling_profile",
                 "arm_flight_control",
                 "disarm_flight_control",
             },
         )
         self.assertTrue(by_name["get_flight_status"].annotations.read_only_hint)
+        self.assertTrue(by_name["get_practice_status"].annotations.read_only_hint)
+        self.assertFalse(by_name["get_practice_status"].annotations.destructive_hint)
+        self.assertFalse(by_name["control_practice_mission"].annotations.read_only_hint)
+        self.assertTrue(by_name["control_practice_mission"].annotations.destructive_hint)
+        self.assertFalse(by_name["control_practice_mission"].annotations.idempotent_hint)
         self.assertTrue(by_name["arm_flight_control"].annotations.destructive_hint)
+        self.assertTrue(by_name["land_at_airport"].annotations.destructive_hint)
+        self.assertFalse(by_name["land_at_airport"].annotations.read_only_hint)
         self.assertFalse(by_name["set_flight_directive"].annotations.open_world_hint)
+        self.assertFalse(by_name["prepare_refueling_profile"].annotations.read_only_hint)
+        self.assertFalse(by_name["prepare_refueling_profile"].annotations.destructive_hint)
+        self.assertFalse(by_name["cancel_refueling_profile"].annotations.destructive_hint)
 
     def test_tool_handlers_control_the_active_session(self) -> None:
         self.assertFalse(mcp_server.get_flight_status()["armed"])
@@ -86,6 +127,12 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(result["directive"]["heading_deg"], 180)
         prepared = mcp_server.prepare_93rd_landing_profile("left")
         self.assertTrue(prepared["landing_profile"]["prepared"])
+        recovered = mcp_server.prepare_overhead_recovery("Al Dhafra", "13L", "left")
+        self.assertTrue(recovered["overhead_recovery"]["prepared"])
+        self.assertEqual(
+            self.session.calls[-1],
+            ("prepare_recovery", "Al Dhafra", "13L", "left"),
+        )
         cancelled = mcp_server.cancel_landing_profile("test cancel")
         self.assertIsNone(cancelled["landing_profile"])
         self.assertTrue(mcp_server.arm_flight_control("ARM DCS AI PILOT")["armed"])
@@ -95,6 +142,22 @@ class MCPServerTests(unittest.TestCase):
     def test_server_instructions_require_user_authorization(self) -> None:
         self.assertIn("Never arm unless the user explicitly asks", mcp_server.INSTRUCTIONS)
         self.assertIn("weapons", mcp_server.INSTRUCTIONS)
+
+    def test_one_action_landing_defaults_to_live_nearest_runway(self) -> None:
+        self.assertTrue(mcp_server.land_at_airport("ARM DCS AI PILOT")["armed"])
+        self.assertEqual(self.session.calls[-1], ("land", "ARM DCS AI PILOT", "", "", "left"))
+
+    def test_refueling_preparation_defaults_to_bounded_precontact_and_never_arms(self):
+        self.assertFalse(mcp_server.prepare_refueling_profile("Arco")["armed"])
+        self.assertEqual(self.session.calls[-1], ("prepare_refueling", "Arco", "", {
+            "precontact_only": True, "maximum_duration_s": 10, "radio_mission": None,
+        }))
+        self.assertFalse(mcp_server.prepare_refueling_profile(
+            "Arco", radio_mission="offline.miz")["armed"])
+        self.assertEqual(self.session.calls[-1][-1]["radio_mission"], "offline.miz")
+        self.assertFalse(mcp_server.cancel_refueling_profile("end test")["armed"])
+        self.assertEqual(self.session.calls[-1], ("cancel_refueling", "end test"))
+
 
 
 if __name__ == "__main__":

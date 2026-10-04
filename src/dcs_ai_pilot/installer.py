@@ -13,6 +13,18 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EXPORTER_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotExport.lua"
 MISSION_HOOK_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotMissionHook.lua"
+PRACTICE_HOOK_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotPracticeHook.lua"
+PRACTICE_HOOK_MARKER = b"DCSAIPilotPracticeHook v3"
+PRACTICE_HOOK_MARKERS = (
+    b"DCSAIPilotPracticeHook v1", b"DCSAIPilotPracticeHook v2", PRACTICE_HOOK_MARKER,
+)
+MISSION_HOOK_MARKERS = (
+    b"DCSAIPilotMissionHook v1",
+    b"DCSAIPilotMissionHook v2",
+    b"DCSAIPilotMissionHook v3",
+    b"DCSAIPilotMissionHook v4",
+    b"DCSAIPilotMissionHook v5",
+)
 BEGIN_MARKER = b"-- DCS AI Pilot BEGIN (managed by install_export.py)"
 END_MARKER = b"-- DCS AI Pilot END"
 MANAGED_PATTERN = re.compile(
@@ -110,6 +122,23 @@ def _atomic_write(path: Path, content: bytes) -> None:
             temporary.unlink()
 
 
+def install_practice_hook(variant: Path, *, dry_run: bool = False) -> list[str]:
+    source = PRACTICE_HOOK_SOURCE.read_bytes()
+    if PRACTICE_HOOK_MARKER not in source:
+        raise RuntimeError(f"unrecognized practice hook source: {PRACTICE_HOOK_SOURCE}")
+    destination = variant / "Scripts" / "Hooks" / "DCSAIPilotPracticeHook.lua"
+    current = destination.read_bytes() if destination.exists() else None
+    if current == source:
+        return [f"practice hook already current at {destination}"]
+    if dry_run:
+        return [f"would copy practice hook to {destination}"]
+    messages = []
+    if destination.exists():
+        messages.append(f"backed up practice hook to {_backup(destination).name}")
+    _atomic_write(destination, source)
+    return [*messages, f"copied practice hook to {destination}"]
+
+
 def install_variant(
     variant: Path,
     *,
@@ -121,7 +150,7 @@ def install_variant(
     hook_source = mission_hook_source.read_bytes()
     if b"DCSAIPilotExport v2" not in source:
         raise RuntimeError(f"unrecognized exporter source: {exporter_source}")
-    if b"DCSAIPilotMissionHook v1" not in hook_source:
+    if b"DCSAIPilotMissionHook v5" not in hook_source:
         raise RuntimeError(f"unrecognized mission hook source: {mission_hook_source}")
     scripts = variant / "Scripts"
     export_lua = scripts / "Export.lua"
@@ -146,7 +175,7 @@ def install_variant(
         if dry_run:
             messages.append(f"would copy exporter to {destination}")
         else:
-            if destination.exists() and b"DCSAIPilotExport v2" not in (current or b""):
+            if destination.exists():
                 messages.append(f"backed up existing exporter to {_backup(destination).name}")
             _atomic_write(destination, source)
             messages.append(f"copied exporter to {destination}")
@@ -158,8 +187,8 @@ def install_variant(
         if dry_run:
             messages.append(f"would copy mission hook to {hook_destination}")
         else:
-            if hook_destination.exists() and b"DCSAIPilotMissionHook v1" not in (
-                current_hook or b""
+            if hook_destination.exists() and not any(
+                marker in (current_hook or b"") for marker in MISSION_HOOK_MARKERS
             ):
                 messages.append(
                     f"backed up existing mission hook to {_backup(hook_destination).name}"
@@ -168,6 +197,7 @@ def install_variant(
             messages.append(f"copied mission hook to {hook_destination}")
     else:
         messages.append(f"mission hook already current at {hook_destination}")
+    messages.extend(install_practice_hook(variant, dry_run=dry_run))
     return messages
 
 
@@ -202,13 +232,23 @@ def uninstall_variant(variant: Path, *, dry_run: bool = False) -> list[str]:
                 destination.parent.rmdir()
     if hook_destination.exists():
         content = hook_destination.read_bytes()
-        if b"DCSAIPilotMissionHook v1" not in content:
+        if not any(marker in content for marker in MISSION_HOOK_MARKERS):
             messages.append(f"left unrecognized mission hook untouched: {hook_destination}")
         elif dry_run:
             messages.append(f"would remove {hook_destination}")
         else:
             hook_destination.unlink()
             messages.append(f"removed {hook_destination}")
+    practice_destination = scripts / "Hooks" / "DCSAIPilotPracticeHook.lua"
+    if practice_destination.exists():
+        if not any(marker in practice_destination.read_bytes() for marker in PRACTICE_HOOK_MARKERS):
+            messages.append(f"left unrecognized practice hook untouched: {practice_destination}")
+        elif dry_run:
+            messages.append(f"would remove {practice_destination}")
+        else:
+            backup = _backup(practice_destination)
+            practice_destination.unlink()
+            messages.append(f"removed {practice_destination} (backup {backup.name})")
     return messages
 
 
@@ -220,10 +260,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--variant", action="append", default=[], metavar="NAME")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--uninstall", action="store_true")
+    parser.add_argument(
+        "--practice-only", action="store_true",
+        help="install only the practice reset hook, preserving the current flight bridge",
+    )
     args = parser.parse_args(argv)
+    if args.practice_only and args.uninstall:
+        parser.error("--practice-only cannot be combined with --uninstall")
     try:
         variants = resolve_variants(args.saved_games_root.resolve(), args.variant)
         operation = uninstall_variant if args.uninstall else install_variant
+        if args.practice_only:
+            operation = install_practice_hook
         for variant in variants:
             print(f"{'Uninstalling from' if args.uninstall else 'Installing into'} {variant.name}")
             for message in operation(variant, dry_run=args.dry_run):

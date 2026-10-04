@@ -12,4 +12,5 @@ pilot.toml
 .env
 logs/
 traces/
+.miz_extract/
 *.csv

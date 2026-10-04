@@ -18,6 +18,7 @@ async def probe() -> None:
     environment["PYTHONPATH"] = str(ROOT / "src")
     environment["DCS_AI_PILOT_TELEMETRY_PORT"] = "0"
     environment["DCS_AI_PILOT_COMMAND_PORT"] = "9"
+    environment["DCS_AI_PILOT_AUTO_OVERLAY"] = "0"
     parameters = StdioServerParameters(
         command=sys.executable,
         args=["-m", "dcs_ai_pilot.mcp_server"],
@@ -32,10 +33,16 @@ async def probe() -> None:
         tools = await session.list_tools()
         expected = {
             "get_flight_status",
+            "get_practice_status",
+            "control_practice_mission",
             "set_flight_directive",
             "hold_current_flight",
             "prepare_93rd_landing_profile",
+            "prepare_overhead_recovery",
+            "land_at_airport",
             "cancel_landing_profile",
+            "prepare_refueling_profile",
+            "cancel_refueling_profile",
             "arm_flight_control",
             "disarm_flight_control",
         }

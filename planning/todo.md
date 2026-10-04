@@ -1,0 +1,158 @@
+# Plan: a self-contained AI pilot for any airfield, runway, tanker and mission
+
+Status: proposed on 2026-10-04 and awaiting the user's approval. Nothing below is
+implemented yet.
+
+## Goal
+
+The F-16 pilot should land at any suitable fixed-wing runway on any DCS map, and
+refuel from any compatible tanker, in any single-player mission at any time. It
+must need no specific airport, runway, `.miz`, slot, trainer mission or
+hand-measured trim.
+
+Out of scope:
+- Multiplayer automation (AGENTS.md).
+- Carriers and FARPs (not F-16 operations).
+- Aircraft other than the F-16C_50, for now.
+
+## Principle: discover, express relative, learn trim
+
+1. **Discover.** Read every input from live DCS: all airbases and runways on the
+   map, wind at the field, field elevation and slope, and all tankers with their
+   type, callsign, frequency, track, altitude and speed. Do not ship tables of
+   places.
+2. **Express everything relative to what was discovered.** Every decision
+   threshold and target lives in the runway frame (height above threshold,
+   distance from threshold, runway widths) or the tanker frame. The same table
+   then works at Al Dhafra, in Kola or in Nevada.
+3. **Learn trim online.** Integral action and estimators learn the throttle and
+   pitch trim for today's weight, loadout, temperature and field elevation.
+   Constants measured on one Al Dhafra pass or one tanker trial become initial
+   guesses, not answers.
+
+The "decision matrix" is deterministic Python: facts, then a declarative rule
+table, then a decision. `landing_policy.final_limits` and `advisory_matrix.py`
+already follow this pattern.
+- **PID** is the fast control law. It does not make decisions.
+- **JEV** stays an optional shadow advisor. It may join the decision path only
+  after it beats the rules baseline on an untouched multi-airport test set (see
+  `docs/jev-integration-review.md`). Its only measured result so far is 0%
+  recall on Al Dhafra data.
+
+## Phase 0: safety net (offline)
+
+- [ ] Decide how to handle the large uncommitted working tree before any `src/`
+  edit (needs the user).
+- [ ] Portable scenario generator for tests:
+  - runways from every installed theatre, covering elevations −100 to 4,500 m,
+    lengths, widths, slopes and wind (head, cross, tail);
+  - tankers on straight and orbit legs at several altitudes and speeds.
+  - Extend `tests/test_airport_portability.py`.
+- [ ] Acceptance: the current controllers run through the generator, and the
+  per-scenario metrics are recorded as the baseline.
+
+## Phase 1: portable flying (PID, from `.lab/pid`)
+
+- [ ] Promote `.lab/pid/pid.py` to `src/dcs_ai_pilot/pid.py` with unit tests:
+  - anti-windup;
+  - bumpless gain change;
+  - derivative on the measurement.
+- [ ] PI throttle in FlightController.
+  - Offline result: removes the 17–37 kt steady-state speed error on the
+    identified jets.
+  - The trim becomes the integrator's initial value.
+- [ ] Learned throttle trim in landing and recovery.
+  - Replaces `LANDING_THROTTLE_TRIM` 0.35 and recovery's 0.60.
+  - Seed it from the last cruise integrator value when available.
+- [ ] Cruise `pitch_rate_damping`.
+  - The current loop has about 0° phase margin on the identified plants;
+    recovery's live-proven value is 3.0.
+  - Shadow mode first, then a supervised climb and level-off.
+- [ ] Zoned vertical-speed integrator (60 m), after damping is in.
+- [ ] Refactor the landing and refueling hand-rolled integrators onto `PID`.
+  Acceptance: bit-identical replay.
+- [ ] Later: schedule gains on TAS/IAS (density altitude) where the scenario
+  generator shows degradation at high fields.
+
+## Phase 2: portable landing decisions
+
+- [ ] **Full-map runway catalogue.**
+  - Page the full list instead of the nearest 12 (Python cap 24).
+  - Make it selectable by name from anywhere on the map, and keep it valid while
+    flying toward a distant field.
+- [ ] **Wind-aware runway choice.**
+  - Read wind at the threshold (`atmosphere.getWind` in the hook).
+  - Choose the runway by headwind, with crosswind and tailwind limits.
+  - Report "no suitable runway" instead of guessing.
+- [ ] **Runway suitability.**
+  - Estimate F-16 landing distance from weight (existing AoA weight estimate),
+    density altitude and slope, against the available length.
+  - Reject unsuitable fields with a reason.
+  - Unknown displaced threshold gives a conservative aim point.
+  - A missing `land.getHeight` becomes an error, not 0.
+- [ ] **Traffic side.** Choose it from terrain and parallel runways. Default to
+  left only when there is no information.
+- [ ] **Height references.**
+  - Pattern and approach gates use height above threshold. The current gates are
+    radar AGL: arming 1,000–2,500 ft, SHORT_FINAL 150 ft, flare 50 ft and the
+    stabilized-approach table.
+  - Radar AGL is kept only for terrain-protection guards.
+  - Add a typed field-relative height so the two cannot be mixed.
+- [ ] **Declarative landing decision table.**
+  - Express phase transitions and go-around gates as one runway-relative table,
+    with tests for each row.
+  - Rename the profile from `93rd-F16-LT-PG` to a generic overhead profile.
+  - The F16LT trainer becomes an optional enrichment only. Losing trainer state
+    mid-pattern must not fault recovery when the generic tracker can continue.
+- [ ] **Remove site-tuned limits.**
+  - `session.py` uses 16 m/s "Al Dhafra sink".
+  - The 205 KCAS human final-speed ceiling should become a weight-based
+    approach-speed schedule.
+- [ ] Later: terrain-aware arrival and missed approach. A terrain check along
+  the arrival and go-around tracks uses `land.getHeight`, or the decoded
+  terrain-class grids from the parent repository as context.
+
+## Phase 3: portable refueling decisions
+
+- [ ] **Tanker discovery tool** (read-only MCP and CLI).
+  - List every tanker in the mission at any distance, with type, callsign,
+    frequency, altitude, speed and track.
+  - Drop the requirement to type an exact unit name.
+- [ ] **Per-tanker-type station table** in the repository, with provenance:
+  - KC-135 boom stations and calibrated contact (−23.66, −8.20, 0) m, moved out
+    of the gitignored `logs/`.
+  - Drogue tankers are reported as incompatible with the F-16, not attempted.
+  - Replace the scattered `"KC-135"` and `F-16C_50` literals with this table.
+- [ ] **MCP parity.** `prepare_refueling_profile` gains calibration, trim, fuel
+  target and turn-rate parameters. Trim defaults to learning.
+- [ ] **Fix the fuel target.** `target_fuel_fraction` 0.85 of internal fuel
+  disconnects at once with external tanks. Use the relative fuel gain or
+  full-tank detection.
+- [ ] **Radio robustness.**
+  - Use the structured path where available.
+  - Bind the tanker without "no other aircraft within 2 km".
+  - Do not depend on English subtitles where possible.
+  - Remove the literal `radio_observer_available: true`.
+- [ ] **Rendezvous and join-up**, a new phase.
+  - Intercept the tanker track from any distance, then move to observation and
+    precontact.
+  - Offline simulator first, then shadow.
+- [ ] **Orbit and racetrack.** Qualify station keeping and transfer in tanker
+  turns; revisit the 0.040 rad/s cap.
+
+## Phase 4: live qualification (needs the user's arming phrase for each trial)
+
+- [ ] Landings: shadow, then supervised, across maps, both runway directions,
+  elevations, slopes, winds, weights and traffic sides. Record the full set
+  listed in the README.
+- [ ] Refueling: altitudes, speeds, loadouts, straight and orbit legs, and
+  join-up from distance.
+- [ ] Report coverage explicitly. A simulator pass does not stand in for a
+  missing live result.
+
+## Order
+
+Phase 0 → Phase 1 (PI throttle first) → Phase 2 → Phase 3, with Phase 4
+trials after each phase. Each step is small, simulator-tested and shadow-tested
+before any live control, per AGENTS.md (Gall's Law: keep the working system
+working while extending it).

@@ -13,21 +13,26 @@ def telemetry(
     *,
     heading_deg: float = 0,
     bank_deg: float = 0,
+    pitch_deg: float = 0,
     roll_rate_dps: float = 0,
+    altitude_ft: float = 15_000,
+    vertical_speed_fpm: float = 0,
     agl_m: float = 3000,
 ) -> Telemetry:
+    vertical_speed_mps = vertical_speed_fpm * 0.3048 / 60.0
     return Telemetry(
         sequence=1,
         model_time=1,
         aircraft="F-16C_50",
-        position_m=Vec3(0, 4572, 0),
+        position_m=Vec3(0, altitude_ft * 0.3048, 0),
+        velocity_mps=Vec3(154.3, vertical_speed_mps, 0),
         angular_velocity_rps=Vec3(math.radians(roll_rate_dps), 0, 0),
         heading_rad=math.radians(heading_deg),
-        pitch_rad=0,
+        pitch_rad=math.radians(pitch_deg),
         bank_rad=math.radians(bank_deg),
         ias_mps=154.3,
         tas_mps=154.3,
-        vertical_speed_mps=0,
+        vertical_speed_mps=vertical_speed_mps,
         agl_m=agl_m,
     )
 
@@ -75,6 +80,22 @@ class ControlTests(unittest.TestCase):
             SafetyGate().validate_directive(
                 FlightDirective(heading_deg=0, altitude_ft=100, airspeed_kts=300)
             )
+
+    def test_altitude_loop_uses_flight_path_not_gear_down_pitch_attitude(self) -> None:
+        """A nose-up, level F-16 must still climb when it is below target."""
+
+        controller = FlightController()
+        sample = telemetry(
+            pitch_deg=6.4,
+            altitude_ft=15_000,
+            vertical_speed_fpm=42.0,
+        )
+        target = FlightDirective(heading_deg=0, altitude_ft=15_300, airspeed_kts=300)
+        command = AxisCommand()
+        for _ in range(20):
+            command = controller.update(sample, target, dt=0.05)
+
+        self.assertGreater(command.pitch, 0.08)
 
     def test_offline_controller_converges(self) -> None:
         target = FlightDirective(heading_deg=90, altitude_ft=15000, airspeed_kts=300)

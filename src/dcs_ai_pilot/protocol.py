@@ -7,7 +7,8 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-from .models import AxisCommand, ControlAck, Telemetry, Vec3
+from .config import MAX_COMMAND_TTL_S
+from .models import REFUELING_RELEASE_OUTCOMES, AxisCommand, ControlAck, Telemetry, Vec3
 
 SOURCE = "DCSAIPilot"
 VERSION = 2
@@ -27,10 +28,28 @@ def _optional_number(value: Any, name: str) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise PacketError(f"{name} must be a number or null")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise PacketError(f"{name} must be finite") from exc
     if not math.isfinite(result):
         raise PacketError(f"{name} must be finite")
     return result
+
+
+def _required_number(value: Any, name: str) -> float:
+    result = _optional_number(value, name)
+    if result is None:
+        raise PacketError(f"{name} must be a number")
+    return result
+
+
+def _optional_bool(value: Any, name: str) -> bool:
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise PacketError(f"{name} must be boolean")
+    return value
 
 
 def _optional_vec(value: Any, name: str) -> Vec3 | None:
@@ -38,7 +57,7 @@ def _optional_vec(value: Any, name: str) -> Vec3 | None:
         return None
     try:
         return Vec3.from_mapping(value, name)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise PacketError(str(exc)) from exc
 
 
@@ -64,29 +83,47 @@ def _control_ack(value: Any) -> ControlAck | None:
     wheel_brake = value.get("wheel_brake", False)
     if not isinstance(wheel_brake, bool):
         raise PacketError("control_ack.wheel_brake must be boolean")
+    fault = value.get("fault")
+    if fault is not None and not isinstance(fault, str):
+        raise PacketError("control_ack.fault must be a string or null")
+    release = value.get("refueling_release")
+    if release is not None and (
+        not isinstance(release, str) or release not in REFUELING_RELEASE_OUTCOMES
+    ):
+        raise PacketError("control_ack.refueling_release is not a known outcome")
     return ControlAck(
         active=active,
         session=session,
         sequence=sequence,
-        pitch=float(_optional_number(value.get("pitch", 0.0), "control_ack.pitch")),
-        roll=float(_optional_number(value.get("roll", 0.0), "control_ack.roll")),
-        rudder=float(_optional_number(value.get("rudder", 0.0), "control_ack.rudder")),
-        throttle=float(_optional_number(value.get("throttle", 0.0), "control_ack.throttle")),
+        pitch=_required_number(value.get("pitch", 0.0), "control_ack.pitch"),
+        roll=_required_number(value.get("roll", 0.0), "control_ack.roll"),
+        rudder=_required_number(value.get("rudder", 0.0), "control_ack.rudder"),
+        throttle=_required_number(value.get("throttle", 0.0), "control_ack.throttle"),
         gear_down=gear_down,
         wheel_brake=wheel_brake,
+        fault=None if fault is None else fault[:240],
+        refueling_disconnect_applied=_optional_bool(
+            value.get("refueling_disconnect_applied"), "control_ack.refueling_disconnect_applied"
+        ),
+        refueling_release=release,
     )
 
 
 def parse_telemetry(datagram: bytes) -> Telemetry:
     try:
         payload = json.loads(datagram.decode("utf-8"), parse_constant=_reject_json_constant)
-    except (UnicodeDecodeError, json.JSONDecodeError, PacketError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise PacketError(f"invalid telemetry JSON: {exc}") from exc
     if not isinstance(payload, Mapping):
         raise PacketError("telemetry packet must be a JSON object")
     if payload.get("source") != SOURCE or payload.get("kind") != "telemetry":
         raise PacketError("unexpected telemetry source or kind")
-    if payload.get("version") not in SUPPORTED_TELEMETRY_VERSIONS:
+    version = payload.get("version")
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version not in SUPPORTED_TELEMETRY_VERSIONS
+    ):
         raise PacketError(f"unsupported telemetry version: {payload.get('version')!r}")
 
     sequence = payload.get("sequence")
@@ -135,6 +172,9 @@ def parse_telemetry(datagram: bytes) -> Telemetry:
         if isinstance(payload.get("gear"), Mapping)
         else None,
         control_ack=_control_ack(payload.get("control_ack")),
+        refueling_disconnect_supported=_optional_bool(
+            payload.get("refueling_disconnect_supported"), "refueling_disconnect_supported"
+        ),
     )
 
 
@@ -143,6 +183,7 @@ def encode_command(
     *,
     session_id: str,
     sequence: int,
+    model_time: float,
     expires_model_time: float,
     armed: bool,
 ) -> bytes:
@@ -150,10 +191,13 @@ def encode_command(
 
     if not session_id or not all(character in "0123456789abcdef" for character in session_id):
         raise ValueError("session_id must contain lowercase hexadecimal characters")
-    if sequence < 0:
-        raise ValueError("sequence must be non-negative")
-    if not math.isfinite(expires_model_time):
-        raise ValueError("expires_model_time must be finite")
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
+        raise ValueError("sequence must be a non-negative integer")
+    if not math.isfinite(model_time) or not math.isfinite(expires_model_time):
+        raise ValueError("command times must be finite")
+    ttl = expires_model_time - model_time
+    if not 0.0 < ttl <= MAX_COMMAND_TTL_S + 1e-6:
+        raise ValueError(f"command expiry must be within {MAX_COMMAND_TTL_S} seconds")
     bounded = command.bounded()
     gear_code = -1 if bounded.gear_down is None else int(bounded.gear_down)
     return (

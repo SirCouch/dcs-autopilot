@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from threading import RLock
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
+from .config import RuntimeConfig, runtime_config_from_environment
 from .models import FlightDirective
-from .runtime import RuntimeConfig
+from .overlay_process import OverlaySupervisor, overlay_autostart_enabled
+from .practice import PracticeClient
 from .session import ARM_CONFIRMATION, FlightSession, FlightSessionError
 
 INSTRUCTIONS = (
@@ -20,24 +21,26 @@ INSTRUCTIONS = (
     "get_flight_status before changing state. Never arm unless the user explicitly asks "
     f"to arm and personally provides the exact phrase '{ARM_CONFIRMATION}'. After arming, "
     "check status after each maneuver and disarm on stale telemetry, errors, or unsafe state. "
-    "Use only flight directives or the guarded 93rd landing profile; weapons, targeting, "
-    "countermeasures, and multiplayer automation are out of scope. The authority overlay is "
-    "truthful only when dcs_control_acknowledged is true."
+    "Use only flight directives, land_at_airport, guarded experimental refueling, "
+    "the guarded runway recovery, or the 93rd "
+    "landing profile; weapons, targeting, countermeasures, and multiplayer automation are "
+    "out of scope. The authority overlay is truthful only when "
+    "dcs_control_acknowledged is true. Use get_practice_status and "
+    "control_practice_mission to reset/pause/resume a user-requested offline practice "
+    "attempt. Reset discards current mission progress and returns paused and disarmed; "
+    "resume does not arm. Never carry an arm authorization across a fault or reset."
+    " Refueling defaults to a ten-second precontact-only test; it cannot approach contact. "
+    "Full refueling geometry and gains remain unqualified in DCS. Prepare and review "
+    "refueling status before requesting the user's arming phrase."
 )
 
 _session_lock = RLock()
 _session: FlightSession | None = None
+_overlay_supervisor: OverlaySupervisor | None = None
 
 
 def _runtime_config_from_environment() -> RuntimeConfig:
-    return RuntimeConfig(
-        telemetry_port=int(os.environ.get("DCS_AI_PILOT_TELEMETRY_PORT", "34390")),
-        command_port=int(os.environ.get("DCS_AI_PILOT_COMMAND_PORT", "34391")),
-        overlay_port=int(os.environ.get("DCS_AI_PILOT_OVERLAY_PORT", "34392")),
-        command_ttl_s=float(os.environ.get("DCS_AI_PILOT_COMMAND_TTL_S", "0.25")),
-        telemetry_timeout_s=float(os.environ.get("DCS_AI_PILOT_TELEMETRY_TIMEOUT_S", "0.5")),
-        mission_timeout_s=float(os.environ.get("DCS_AI_PILOT_MISSION_TIMEOUT_S", "0.75")),
-    )
+    return runtime_config_from_environment()
 
 
 def _replace_session(session: FlightSession | None) -> None:
@@ -48,6 +51,26 @@ def _replace_session(session: FlightSession | None) -> None:
         _session = session
 
 
+def _replace_overlay_supervisor(supervisor: OverlaySupervisor | None) -> None:
+    """Set the overlay supervisor; isolated for lifecycle management and tests."""
+
+    global _overlay_supervisor
+    with _session_lock:
+        _overlay_supervisor = supervisor
+
+
+def _ensure_overlay() -> dict[str, Any] | None:
+    with _session_lock:
+        supervisor = _overlay_supervisor
+    return None if supervisor is None else supervisor.ensure_running()
+
+
+def _overlay_status() -> dict[str, Any] | None:
+    with _session_lock:
+        supervisor = _overlay_supervisor
+    return None if supervisor is None else supervisor.status()
+
+
 def _require_session() -> FlightSession:
     with _session_lock:
         if _session is None:
@@ -56,18 +79,28 @@ def _require_session() -> FlightSession:
         # Codex can initialize an MCP server more than once while refreshing its
         # tool catalog. Defer the exclusive UDP bind until an actual tool call so
         # discovery cannot race another short-lived initialization.
-        session.start()
-        return session
+    _ensure_overlay()
+    session.start()
+    return session
 
 
 @asynccontextmanager
 async def _lifespan(_server: MCPServer[Any]) -> AsyncIterator[dict[str, FlightSession]]:
-    session = FlightSession(config=_runtime_config_from_environment())
+    config = _runtime_config_from_environment()
+    session = FlightSession(config=config)
+    overlay = OverlaySupervisor(
+        host=config.host,
+        port=config.overlay_port,
+        enabled=overlay_autostart_enabled(),
+    )
     _replace_session(session)
+    _replace_overlay_supervisor(overlay)
     try:
         yield {"flight_session": session}
     finally:
         session.stop()
+        overlay.close()
+        _replace_overlay_supervisor(None)
         _replace_session(None)
 
 
@@ -98,7 +131,36 @@ def get_flight_status() -> dict[str, Any]:
     # background thread one telemetry timeout to ingest DCS's next 20 Hz packet
     # so an initial status request does not report a false disconnect.
     session.wait_for_fresh_telemetry(timeout_s=session.config.telemetry_timeout_s)
-    return session.status()
+    status = session.status()
+    status["authority_overlay"] = _overlay_status()
+    return status
+
+
+@server.tool(
+    title="Get DCS practice mission status",
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+    ),
+)
+def get_practice_status() -> dict[str, Any]:
+    """Read mission generation, pause/loading state and offline restart-hook readiness."""
+    return PracticeClient().request()
+
+
+@server.tool(
+    title="Control offline DCS practice mission",
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False,
+    ),
+)
+def control_practice_mission(action: Literal["reset", "pause", "resume"]) -> dict[str, Any]:
+    """Disarm, then reset/pause/resume the current offline mission on user request.
+
+    Reset discards the current attempt and waits for a fresh paused mission.
+    No action arms flight control. Use resume, inspect fresh flight status, and
+    obtain the exact arming phrase before another controlled attempt.
+    """
+    return _require_session().practice_action(action)
 
 
 @server.tool(
@@ -168,6 +230,63 @@ def prepare_93rd_landing_profile(traffic_side: str = "left") -> dict[str, Any]:
 
 
 @server.tool(
+    title="Prepare airport overhead recovery",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    ),
+)
+def prepare_overhead_recovery(
+    airbase: str = "",
+    runway_designator: str = "",
+    traffic_side: str = "left",
+) -> dict[str, Any]:
+    """Prepare, but do not arm, recovery to a live DCS runway and overhead break.
+
+    The Saved Games hook supplies exact nearby ``Airbase:getRunways`` geometry,
+    so this does not require a grading-overlay ``.miz``. Empty airbase/runway
+    values select the nearest directional threshold. Live DCS runway geometry
+    works across terrains; bundled map data is optional location context.
+    """
+
+    return _require_session().prepare_overhead_recovery(
+        airbase,
+        runway_designator,
+        traffic_side,
+    )
+
+
+@server.tool(
+    title="Land the F-16 at an airport",
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=False,
+    ),
+)
+def land_at_airport(
+    confirmation: str,
+    airbase: str = "",
+    runway_designator: str = "",
+    traffic_side: str = "left",
+) -> dict[str, Any]:
+    """Select a live runway, prepare its overhead recovery, and arm in one action.
+
+    Empty airport/runway values choose the nearest available runway. Requires
+    fresh airborne F-16 telemetry, live runway geometry, and measured 1x timing.
+    Call only after the user personally supplies 'ARM DCS AI PILOT'. A failed
+    start remains disarmed; a fault or go-around never starts a second attempt.
+    """
+
+    return _require_session().land_at_airport(
+        confirmation, airbase, runway_designator, traffic_side
+    )
+
+
+@server.tool(
     title="Cancel DCS landing profile",
     annotations=ToolAnnotations(
         readOnlyHint=False,
@@ -179,9 +298,47 @@ def prepare_93rd_landing_profile(traffic_side: str = "left") -> dict[str, Any]:
 def cancel_landing_profile(
     reason: str = "Codex cancelled the landing profile",
 ) -> dict[str, Any]:
-    """Disarm immediately and return to the normal conservative controller."""
+    """Disarm immediately, cancel landing/recovery, and return to manual directives."""
 
     return _require_session().cancel_landing_profile(reason)
+
+
+@server.tool(
+    title="Prepare experimental DCS refueling",
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False,
+    ),
+)
+def prepare_refueling_profile(
+    tanker_id: str, log_path: str = "", precontact_only: bool = True,
+    maximum_duration_s: float = 10, radio_mission: str | None = None,
+) -> dict[str, Any]:
+    """Prepare disarmed F-16/KC-135 shadow guidance from newly appended DCS frames.
+
+    Defaults to precontact station keeping, with approach to contact disabled.
+    No Ready call is required for that preparation experiment. Full refueling
+    requires the observed Ready call and actual clearance before closure.
+    Supplying the exact radio_mission filename opts into automatic Intent/Ready
+    after arming and a stable precontact hold; it never sends radio while disarmed.
+    Arming remains a separate destructive tool with the exact personal phrase.
+    A new preparation is required after log rotation or mission reset.
+    """
+    return _require_session().prepare_refueling_profile(
+        tanker_id, log_path, precontact_only=precontact_only,
+        maximum_duration_s=maximum_duration_s,
+        radio_mission=radio_mission,
+    )
+
+
+@server.tool(
+    title="Cancel DCS refueling",
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+    ),
+)
+def cancel_refueling_profile(reason: str = "Codex cancelled refueling") -> dict[str, Any]:
+    """Disarm and close the experimental refueling profile; never arm another mode."""
+    return _require_session().cancel_refueling_profile(reason)
 
 
 @server.tool(

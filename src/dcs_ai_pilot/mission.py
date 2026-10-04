@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from urllib.parse import unquote
 
-from .models import Telemetry
+from .models import MPS_TO_KNOTS, Telemetry
 
 NM_M = 1852.0
 FEET_TO_METERS = 0.3048
@@ -47,6 +47,29 @@ class Runway:
     threshold_x_m: float
     threshold_y_m: float
     threshold_z_m: float
+    end_y_m: float | None = None
+    raw_length_m: float | None = None
+    threshold_offset_m: float = 0.0
+
+    def __post_init__(self) -> None:
+        required = (
+            self.heading_deg,
+            self.width_m,
+            self.length_m,
+            self.threshold_x_m,
+            self.threshold_y_m,
+            self.threshold_z_m,
+            self.threshold_offset_m,
+        )
+        if not all(math.isfinite(value) for value in required):
+            raise ValueError("runway values must be finite")
+        if self.width_m <= 0.0 or self.length_m <= 0.0:
+            raise ValueError("runway width and usable length must be positive")
+        for value in (self.end_y_m, self.raw_length_m):
+            if value is not None and not math.isfinite(value):
+                raise ValueError("optional runway values must be finite")
+        if self.raw_length_m is not None and self.raw_length_m <= 0.0:
+            raise ValueError("physical runway length must be positive")
 
     @property
     def name(self) -> str:
@@ -64,6 +87,81 @@ class Runway:
     def pattern_altitude_ft_msl(self) -> float:
         return self.threshold_y_m / FEET_TO_METERS + 1500.0
 
+    @property
+    def physical_length_m(self) -> float:
+        return self.length_m if self.raw_length_m is None else self.raw_length_m
+
+    @property
+    def departure_end_x_m(self) -> float:
+        return self.threshold_x_m + math.cos(self.heading_rad) * self.length_m
+
+    @property
+    def departure_end_z_m(self) -> float:
+        return self.threshold_z_m + math.sin(self.heading_rad) * self.length_m
+
+    @property
+    def departure_end_y_m(self) -> float:
+        return self.threshold_y_m if self.end_y_m is None else self.end_y_m
+
+    @property
+    def slope_percent(self) -> float:
+        return (self.departure_end_y_m - self.threshold_y_m) / self.length_m * 100.0
+
+    def surface_elevation_m(self, along_m: float) -> float:
+        """Linearly interpolate the runway datum between its surveyed ends."""
+
+        progress = max(0.0, min(1.0, along_m / self.length_m))
+        return self.threshold_y_m + (
+            self.departure_end_y_m - self.threshold_y_m
+        ) * progress
+
+    def summary(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "airbase": self.airbase,
+            "designator": self.designator,
+            "heading_deg": round(self.heading_deg, 2),
+            "heading_true_deg": round(self.heading_deg, 2),
+            "reciprocal_true_deg": round(self.reciprocal_deg, 2),
+            "usable_length_m": round(self.length_m, 1),
+            "length_m": round(self.length_m, 1),
+            "physical_length_m": round(self.physical_length_m, 1),
+            "width_m": round(self.width_m, 1),
+            "threshold_offset_m": round(self.threshold_offset_m, 1),
+            "threshold_world_m": {
+                "x_north": round(self.threshold_x_m, 1),
+                "y_elevation": round(self.threshold_y_m, 1),
+                "z_east": round(self.threshold_z_m, 1),
+            },
+            "departure_end_world_m": {
+                "x_north": round(self.departure_end_x_m, 1),
+                "y_elevation": round(self.departure_end_y_m, 1),
+                "z_east": round(self.departure_end_z_m, 1),
+            },
+            "slope_percent": round(self.slope_percent, 3),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RunwayCatalogEntry:
+    """One directional runway discovered through DCS's live airbase API."""
+
+    runway: Runway
+    source: str
+
+    def navigation_summary(self, north_m: float, east_m: float) -> dict[str, object]:
+        delta_north = self.runway.threshold_x_m - north_m
+        delta_east = self.runway.threshold_z_m - east_m
+        return {
+            "runway": self.runway.summary(),
+            "source": self.source,
+            "distance_to_threshold_nm": round(math.hypot(delta_north, delta_east) / NM_M, 2),
+            "bearing_to_threshold_true_deg": round(
+                math.degrees(math.atan2(delta_east, delta_north)) % 360.0,
+                1,
+            ),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class RunwayGeometry:
@@ -79,6 +177,111 @@ class RunwayGeometry:
     @property
     def lateral_nm(self) -> float:
         return self.lateral_m / NM_M
+
+
+@dataclass(frozen=True, slots=True)
+class RunwaySituation:
+    """Ownship state in the exact threshold-origin frame used by F16LT."""
+
+    runway: Runway
+    geometry: RunwayGeometry
+    longitudinal_zone: str
+    inside_runway_footprint: bool
+    runway_progress: float
+    centerline_error_widths: float
+    edge_clearance_m: float
+    height_above_threshold_m: float
+    height_above_surface_m: float
+    along_rate_mps: float | None
+    lateral_rate_mps: float | None
+    runway_track_error_deg: float | None
+    target_glidepath_deg: float
+    target_glidepath_height_m: float | None
+    glidepath_height_error_m: float | None
+    touchdown_aimpoint_m: float
+    touchdown_zone_start_m: float
+    touchdown_zone_end_m: float
+    touchdown_zone_relation: str
+    perch_gate_margin_m: float
+
+    def as_dict(self) -> dict[str, object]:
+        geometry = self.geometry
+
+        def rounded(value: float | None, digits: int = 1) -> float | None:
+            return None if value is None else round(value, digits)
+
+        return {
+            # Preserve the original compact keys for existing MCP/overlay consumers.
+            "along_nm": round(geometry.along_nm, 3),
+            "lateral_nm": round(geometry.lateral_nm, 3),
+            "lineup_deg": rounded(geometry.lineup_deg, 2),
+            "glidepath_deg": rounded(geometry.glidepath_deg, 2),
+            "runway": self.runway.summary(),
+            "position": {
+                "longitudinal_zone": self.longitudinal_zone,
+                "along_m": round(geometry.along_m, 1),
+                "lateral_m_right_positive": round(geometry.lateral_m, 1),
+                "runway_progress_percent": round(self.runway_progress * 100.0, 1),
+                "distance_to_threshold_along_m": round(-geometry.along_m, 1),
+                "distance_to_departure_end_m": round(
+                    self.runway.length_m - geometry.along_m, 1
+                ),
+                "inside_runway_footprint": self.inside_runway_footprint,
+            },
+            "centerline": {
+                "error_m_right_positive": round(geometry.lateral_m, 1),
+                "error_runway_widths": round(self.centerline_error_widths, 3),
+                "edge_clearance_m_positive_inside": round(self.edge_clearance_m, 1),
+            },
+            "vertical": {
+                "height_above_threshold_ft": round(
+                    self.height_above_threshold_m / FEET_TO_METERS, 1
+                ),
+                "height_above_local_runway_ft": round(
+                    self.height_above_surface_m / FEET_TO_METERS, 1
+                ),
+            },
+            "motion": {
+                "along_runway_kts": rounded(
+                    None
+                    if self.along_rate_mps is None
+                    else self.along_rate_mps * MPS_TO_KNOTS
+                ),
+                "lateral_right_kts": rounded(
+                    None
+                    if self.lateral_rate_mps is None
+                    else self.lateral_rate_mps * MPS_TO_KNOTS
+                ),
+                "runway_track_error_deg": rounded(self.runway_track_error_deg, 2),
+            },
+            "approach": {
+                "target_glidepath_deg": round(self.target_glidepath_deg, 2),
+                "target_height_ft": rounded(
+                    None
+                    if self.target_glidepath_height_m is None
+                    else self.target_glidepath_height_m / FEET_TO_METERS,
+                    1,
+                ),
+                "height_error_ft_positive_high": rounded(
+                    None
+                    if self.glidepath_height_error_m is None
+                    else self.glidepath_height_error_m / FEET_TO_METERS,
+                    1,
+                ),
+                "perch_gate_margin_m_positive_past_gate": round(
+                    self.perch_gate_margin_m, 1
+                ),
+            },
+            "touchdown_zone": {
+                "relation": self.touchdown_zone_relation,
+                "aimpoint_m_past_threshold": round(self.touchdown_aimpoint_m, 1),
+                "ideal_start_m": round(self.touchdown_zone_start_m, 1),
+                "ideal_end_m": round(self.touchdown_zone_end_m, 1),
+                "distance_to_aimpoint_m": round(
+                    self.touchdown_aimpoint_m - geometry.along_m, 1
+                ),
+            },
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +331,15 @@ class MissionState:
             return default
         return value.lower() in {"1", "true", "yes"}
 
+    @property
+    def ownship_in_air(self) -> bool | None:
+        """DCS Unit:inAir observation, independent of the optional trainer."""
+
+        value = self.fields.get("ownship_in_air")
+        if value not in {"0", "1"}:
+            return None
+        return value == "1"
+
     def runway(self) -> Runway | None:
         values = {
             name: self.number(name)
@@ -142,35 +354,129 @@ class MissionState:
         }
         if any(value is None for value in values.values()):
             return None
-        return Runway(
-            airbase=self.text("runway_airbase", "Unknown"),
-            designator=self.text("runway_name", "RWY"),
-            heading_deg=float(values["runway_heading"]) % 360.0,
-            width_m=float(values["runway_width"]),
-            length_m=float(values["runway_length"]),
-            threshold_x_m=float(values["runway_threshold_x"]),
-            threshold_y_m=float(values["runway_threshold_elevation"]),
-            threshold_z_m=float(values["runway_threshold_z"]),
-        )
+        try:
+            return Runway(
+                airbase=self.text("runway_airbase", "Unknown"),
+                designator=self.text("runway_name", "RWY"),
+                heading_deg=float(values["runway_heading"]) % 360.0,
+                width_m=float(values["runway_width"]),
+                length_m=float(values["runway_length"]),
+                threshold_x_m=float(values["runway_threshold_x"]),
+                threshold_y_m=float(values["runway_threshold_elevation"]),
+                threshold_z_m=float(values["runway_threshold_z"]),
+                end_y_m=self.number("runway_end_elevation"),
+                raw_length_m=self.number("runway_raw_length"),
+                threshold_offset_m=float(self.number("runway_threshold_offset", 0.0) or 0.0),
+            )
+        except ValueError:
+            return None
+
+    def nearby_runways(self) -> tuple[RunwayCatalogEntry, ...]:
+        """Parse the bounded nearby-runway rows exported by the no-.miz hook."""
+
+        try:
+            count = int(self.text("nearby_runway_count", "0"))
+        except ValueError:
+            return ()
+        if not 0 <= count <= 24:
+            return ()
+
+        def optional_number(value: str) -> float | None:
+            if not value:
+                return None
+            try:
+                number = float(value)
+            except ValueError:
+                return None
+            return number if math.isfinite(number) else None
+
+        entries: list[RunwayCatalogEntry] = []
+        seen: set[tuple[str, str, int]] = set()
+        for index in range(1, count + 1):
+            encoded = self.text(f"nearby_runway_{index}")
+            if not encoded:
+                continue
+            values = [unquote(value) for value in encoded.split(",")]
+            if len(values) != 12:
+                continue
+            (
+                airbase,
+                designator,
+                heading_text,
+                width_text,
+                usable_text,
+                raw_text,
+                offset_text,
+                north_text,
+                elevation_text,
+                east_text,
+                end_elevation_text,
+                source,
+            ) = values
+            required = tuple(
+                optional_number(value)
+                for value in (
+                    heading_text,
+                    width_text,
+                    usable_text,
+                    north_text,
+                    elevation_text,
+                    east_text,
+                )
+            )
+            if any(value is None for value in required):
+                continue
+            heading, width, usable, north, elevation, east = required
+            assert heading is not None
+            key = (airbase.casefold(), designator.casefold(), round(heading * 10.0))
+            if key in seen:
+                continue
+            try:
+                runway = Runway(
+                    airbase=airbase or "Unknown",
+                    designator=designator or "RWY",
+                    heading_deg=heading % 360.0,
+                    width_m=float(width),
+                    length_m=float(usable),
+                    threshold_x_m=float(north),
+                    threshold_y_m=float(elevation),
+                    threshold_z_m=float(east),
+                    end_y_m=optional_number(end_elevation_text),
+                    raw_length_m=optional_number(raw_text),
+                    threshold_offset_m=optional_number(offset_text) or 0.0,
+                )
+            except ValueError:
+                continue
+            seen.add(key)
+            entries.append(RunwayCatalogEntry(runway=runway, source=source or "DCS_API"))
+        return tuple(entries)
 
     def summary(self) -> dict[str, object]:
         runway = self.runway()
+        catalog = self.nearby_runways()
         return {
             "active": self.active,
             "version": self.version or None,
             "player": self.player or None,
             "unit_type": self.unit_type or None,
             "phase": self.phase,
+            "ownship_in_air": self.ownship_in_air,
             "reason": self.reason or None,
-            "runway": None
-            if runway is None
-            else {
-                "name": runway.name,
-                "heading_deg": round(runway.heading_deg, 1),
-                "length_m": round(runway.length_m),
-                "width_m": round(runway.width_m),
+            "state_source": self.text("state_source", "mission hook UDP"),
+            "theatre": self.text("theatre") or None,
+            "runway": None if runway is None else runway.summary(),
+            "nearby_runway_catalog": {
+                "count": len(catalog),
+                "source": self.text("nearby_runway_source") or None,
+                "generated_model_time_s": self.number("nearby_runway_generated_t"),
             },
             "arm_dwell_s": self.number("arm_dwell"),
+            "landing_weight": None
+            if self.number("landing_weight") is None
+            else {
+                "estimated_lb": round(float(self.number("landing_weight") or 0.0)),
+                "source_phase": self.text("landing_weight_source_phase") or None,
+            },
             "touchdown": None
             if self.number("touchdown_t") is None
             else {
@@ -237,4 +543,97 @@ def runway_geometry(runway: Runway, telemetry: Telemetry) -> RunwayGeometry:
         lateral_m=lateral,
         lineup_deg=lineup,
         glidepath_deg=glidepath,
+    )
+
+
+def runway_situation(
+    runway: Runway,
+    telemetry: Telemetry,
+    *,
+    target_glidepath_deg: float = 2.5,
+    touchdown_aimpoint_ft: float = 1_000.0,
+    touchdown_half_length_ft: float = 150.0,
+) -> RunwaySituation:
+    """Build dimension-aware runway context for control and MCP status."""
+
+    if telemetry.position_m is None:
+        raise ValueError("runway situation requires aircraft position")
+    if not 0.0 < target_glidepath_deg < 20.0:
+        raise ValueError("target glidepath must be between 0 and 20 degrees")
+    if touchdown_aimpoint_ft <= 0.0 or touchdown_half_length_ft <= 0.0:
+        raise ValueError("touchdown reference dimensions must be positive")
+
+    geometry = runway_geometry(runway, telemetry)
+    if geometry.along_m < 0.0:
+        longitudinal_zone = "approach"
+    elif geometry.along_m <= runway.length_m:
+        longitudinal_zone = "runway"
+    else:
+        longitudinal_zone = "past_departure_end"
+    edge_clearance = runway.width_m * 0.5 - abs(geometry.lateral_m)
+    inside_footprint = longitudinal_zone == "runway" and edge_clearance >= 0.0
+    height_above_threshold = telemetry.position_m.y - runway.threshold_y_m
+    height_above_surface = (
+        telemetry.position_m.y - runway.surface_elevation_m(geometry.along_m)
+    )
+
+    along_rate: float | None = None
+    lateral_rate: float | None = None
+    track_error: float | None = None
+    if telemetry.velocity_mps is not None:
+        forward_x, forward_z = math.cos(runway.heading_rad), math.sin(runway.heading_rad)
+        right_x = math.cos(runway.heading_rad + math.pi / 2.0)
+        right_z = math.sin(runway.heading_rad + math.pi / 2.0)
+        along_rate = (
+            telemetry.velocity_mps.x * forward_x + telemetry.velocity_mps.z * forward_z
+        )
+        lateral_rate = (
+            telemetry.velocity_mps.x * right_x + telemetry.velocity_mps.z * right_z
+        )
+        if math.hypot(along_rate, lateral_rate) >= 0.5:
+            track_error = math.degrees(math.atan2(lateral_rate, along_rate))
+
+    target_height: float | None = None
+    height_error: float | None = None
+    if geometry.along_m < 0.0:
+        horizontal_range = math.hypot(geometry.along_m, geometry.lateral_m)
+        target_height = math.tan(math.radians(target_glidepath_deg)) * horizontal_range
+        height_error = height_above_threshold - target_height
+
+    aimpoint_m = touchdown_aimpoint_ft * FEET_TO_METERS
+    half_length_m = touchdown_half_length_ft * FEET_TO_METERS
+    zone_start = aimpoint_m - half_length_m
+    zone_end = aimpoint_m + half_length_m
+    if geometry.along_m < 0.0:
+        touchdown_relation = "before_threshold"
+    elif geometry.along_m < zone_start:
+        touchdown_relation = "before_ideal_zone"
+    elif geometry.along_m <= zone_end:
+        touchdown_relation = "inside_ideal_zone"
+    elif geometry.along_m <= runway.length_m:
+        touchdown_relation = "past_ideal_zone"
+    else:
+        touchdown_relation = "past_runway"
+
+    return RunwaySituation(
+        runway=runway,
+        geometry=geometry,
+        longitudinal_zone=longitudinal_zone,
+        inside_runway_footprint=inside_footprint,
+        runway_progress=geometry.along_m / runway.length_m,
+        centerline_error_widths=geometry.lateral_m / runway.width_m,
+        edge_clearance_m=edge_clearance,
+        height_above_threshold_m=height_above_threshold,
+        height_above_surface_m=height_above_surface,
+        along_rate_mps=along_rate,
+        lateral_rate_mps=lateral_rate,
+        runway_track_error_deg=track_error,
+        target_glidepath_deg=target_glidepath_deg,
+        target_glidepath_height_m=target_height,
+        glidepath_height_error_m=height_error,
+        touchdown_aimpoint_m=aimpoint_m,
+        touchdown_zone_start_m=zone_start,
+        touchdown_zone_end_m=zone_end,
+        touchdown_zone_relation=touchdown_relation,
+        perch_gate_margin_m=-geometry.along_m - abs(geometry.lateral_m),
     )

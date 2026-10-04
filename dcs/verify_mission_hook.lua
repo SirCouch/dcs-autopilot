@@ -2,8 +2,10 @@
 
 local hookPath = assert(arg[1], "hook path required")
 local sent = {}
+local relayLines = {}
 local callbacks = nil
 local realTime = 10.0
+local ownshipInAir = true
 
 package.loaded["socket"] = nil
 package.preload["socket"] = function()
@@ -39,16 +41,62 @@ end
 
 local missionScriptEnvironment = setmetatable({}, { __index = _G })
 local missionStateEnvironment = setmetatable({}, { __index = _G })
-local missionCalls = 0
-local aDoScriptCalls = 0
-
-missionStateEnvironment.a_do_script = function(source)
-    aDoScriptCalls = aDoScriptCalls + 1
-    local chunk, compileError = compileIn(source, missionScriptEnvironment)
-    if not chunk then error(compileError) end
-    return chunk()
+missionScriptEnvironment.loadstring = function(source)
+    return compileIn(source, missionScriptEnvironment)
 end
-a_do_script = missionStateEnvironment.a_do_script
+missionScriptEnvironment.env = {
+    mission = { theatre = "PersianGulf" },
+    info = function(message, _showMessageBox)
+        relayLines[#relayLines + 1] = message
+    end,
+}
+missionScriptEnvironment.land = {
+    getHeight = function(point)
+        return 15.0 + (point.x + point.y) * 0.000001
+    end,
+}
+local testAirbase = {
+    getName = function() return "Al Dhafra, AFB" end,
+    getPoint = function() return { x = -210000.0, y = 16.0, z = -174000.0 } end,
+    getRunways = function()
+        return {
+            {
+                Name = "13L",
+                course = -math.rad(128.0),
+                length = 3660.0,
+                width = 46.0,
+                position = { x = -210000.0, y = 16.0, z = -174000.0 },
+            },
+        }
+    end,
+}
+missionScriptEnvironment.world = {
+    getAirbases = function() return { testAirbase } end,
+}
+missionScriptEnvironment.coalition = {
+    side = { NEUTRAL = 0, RED = 1, BLUE = 2 },
+    getAirbases = function() return { testAirbase } end,
+    getPlayers = function(side)
+        if side ~= 2 then return {} end
+        return {
+            {
+                getPlayerName = function() return "Test|Pilot" end,
+                inAir = function() return ownshipInAir end,
+                getPoint = function()
+                    return { x = -216000.0, y = 180.0, z = -168000.0 }
+                end,
+            },
+        }
+    end,
+}
+local missionCalls = 0
+local scriptingCalls = 0
+local maximumCallLength = 0
+
+-- Match the observed DCS build: no direct a_do_script in the user-hook or
+-- outer mission state, while net.dostring_in("scripting", ...) executes the
+-- code and then discards its return as the misleading pair "", false.
+a_do_script = nil
 
 net = {
     get_my_player_id = function() return 7 end,
@@ -57,6 +105,16 @@ net = {
         return "Test|Pilot"
     end,
     dostring_in = function(state, source)
+        maximumCallLength = math.max(maximumCallLength, #source)
+        if state == "scripting" then
+            scriptingCalls = scriptingCalls + 1
+            if #source > 4096 then return "", false end
+            local chunk, compileError = compileIn(source, missionScriptEnvironment)
+            if not chunk then return tostring(compileError), false end
+            local ok = pcall(chunk)
+            if not ok then return "", false end
+            return "", false
+        end
         assert(state == "mission")
         missionCalls = missionCalls + 1
         local chunk, compileError = compileIn(source, missionStateEnvironment)
@@ -84,9 +142,12 @@ missionScriptEnvironment.F16LT = {
                     name = "31L",
                     heading_deg = 310.25,
                     width_m = 45.0,
+                    length_m = 3250.0,
                     usableLength_m = 3200.0,
+                    thresholdOffset_m = 50.0,
                     threshold = { x = -215000.5, z = 67500.25 },
                     thresholdElev_m = 16.4,
+                    endElev_m = 18.2,
                 },
                 lastSample = {
                     t = 130.0,
@@ -107,6 +168,8 @@ missionScriptEnvironment.F16LT = {
                 pass = {
                     breakEntryCas_kt = 345.0,
                     maxFinalOvershoot_m = 7.5,
+                    estimatedLandingWeight_lb = 28750.0,
+                    landingWeightSourcePhase = "Downwind",
                     touchdown = {
                         t = 140.0,
                         tdz_ft = 1000.0,
@@ -128,29 +191,90 @@ assert(callbacks, "hook did not register DCS callbacks")
 callbacks.onMissionLoadEnd()
 callbacks.onSimulationFrame()
 
-assert(#sent == 1, "expected one mission-state packet")
-local first = sent[1]
-assert(first.host == "127.0.0.1" and first.port == 34390, "wrong UDP destination")
-assert(string.sub(first.payload, 1, 8) == "F16LTM1|", "wrong protocol prefix")
-assert(string.find(first.payload, "|active=1", 1, true), "trainer was not active")
-assert(string.find(first.payload, "|player=Test%7CPilot", 1, true), "player was not encoded")
-assert(string.find(first.payload, "|phase=FINAL_TURN", 1, true), "phase missing")
-assert(string.find(first.payload, "|runway_name=31L", 1, true), "runway missing")
-assert(string.find(first.payload, "|sample_cas=168", 1, true), "sample missing")
-assert(string.find(first.payload, "|touchdown_tdz=1000", 1, true), "pass state missing")
-assert(string.find(first.payload, "|sequence=1", 1, true), "sequence missing")
-assert(missionCalls == 0, "direct a_do_script path was not preferred")
-assert(aDoScriptCalls >= 2, "mission scripting environment was not queried")
+assert(#sent == 0, "return-free relay should not duplicate active state over UDP")
+assert(#relayLines == 1, "expected one structured mission log relay")
+local first = relayLines[1]
+assert(
+    string.sub(first, 1, 19) == "DCS_AI_PILOT_STATE|",
+    "wrong structured-log prefix: " .. tostring(first)
+)
+assert(
+    string.find(first, "|active=1", 1, true),
+    "trainer was not active: " .. first
+)
+assert(string.find(first, "state_source=F16LT external runtime hook dcs.log relay", 1, true))
+assert(string.find(first, "|player=Test%7CPilot", 1, true), "player was not encoded")
+assert(string.find(first, "|phase=FINAL_TURN", 1, true), "phase missing")
+assert(string.find(first, "|theatre=PersianGulf", 1, true), "theatre missing")
+assert(string.find(first, "|ownship_in_air=1", 1, true), "airborne observation missing")
+assert(string.find(first, "|runway_name=31L", 1, true), "runway missing")
+assert(string.find(first, "|runway_raw_length=3250", 1, true), "raw length missing")
+assert(string.find(first, "|runway_end_elevation=18.2", 1, true), "end elevation missing")
+assert(string.find(first, "|sample_cas=168", 1, true), "sample missing")
+assert(string.find(first, "|landing_weight=28750", 1, true), "landing weight missing")
+assert(string.find(first, "|touchdown_tdz=1000", 1, true), "pass state missing")
+assert(string.find(first, "|nearby_runway_count=2", 1, true), "catalog count missing")
+assert(string.find(first, "|nearby_runway_source=DCS_API", 1, true), "catalog source missing")
+assert(
+    string.find(first, "Al Dhafra%252C AFB,13L,128", 1, true),
+    "catalog row missing inner/outer encoding: " .. first
+)
+assert(scriptingCalls >= 2, "return-discarding scripting path was not exercised")
+assert(missionCalls >= 1, "mission compatibility dispatch was not exercised")
+assert(maximumCallLength < 4096, "bridge injection exceeded DCS's safe call size")
 assert(F16LT == nil, "test leaked F16LT into the user-hook environment")
 
 callbacks.onSimulationFrame()
-assert(#sent == 1, "poll rate limit did not hold")
+assert(#relayLines == 1, "poll rate limit did not hold")
 
-realTime = 10.2
+realTime = 10.3
+ownshipInAir = false
 missionScriptEnvironment.F16LT = nil
 callbacks.onSimulationFrame()
-assert(#sent == 2, "inactive heartbeat missing")
-assert(string.find(sent[2].payload, "|active=0", 1, true), "inactive state missing")
-assert(string.find(sent[2].payload, "|reason=F16LT not loaded", 1, true), "reason missing")
+assert(#relayLines == 2, "inactive structured relay missing")
+assert(string.find(relayLines[2], "|active=0", 1, true), "inactive state missing")
+assert(string.find(relayLines[2], "|ownship_in_air=0", 1, true), "ground contact missing")
+assert(string.find(relayLines[2], "|reason=F16LT not loaded", 1, true), "reason missing")
+assert(
+    string.find(relayLines[2], "|nearby_runway_count=2", 1, true),
+    "generic no-F16LT runway catalogue missing"
+)
+
+-- Relay installation runs on a short backoff after load/slot change and then
+-- only every 120 s; repeated whole-source injection stalled native frames.
+local installs = 0
+local priorDostring = net.dostring_in
+net.dostring_in = function(state, source)
+    if state == "scripting" and source == "__DCSAIPilotBridgeChunks={}" then
+        installs = installs + 1
+    end
+    return priorDostring(state, source)
+end
+callbacks.onMissionLoadEnd()
+realTime = 100.0
+callbacks.onSimulationFrame()
+assert(installs == 1, "mission load did not install the relay immediately")
+for _, t in ipairs({101.0, 102.0, 103.0, 105.0, 110.0, 120.0}) do
+    realTime = t
+    callbacks.onSimulationFrame()
+end
+assert(installs == 5, "backoff schedule 0/2/5/10/20 s not followed: " .. installs)
+for t = 121, 239 do
+    realTime = t
+    callbacks.onSimulationFrame()
+end
+assert(installs == 5, "relay was re-injected inside the refresh period: " .. installs)
+realTime = 240.0
+callbacks.onSimulationFrame()
+assert(installs == 6, "periodic refresh missing")
+callbacks.onPlayerChangeSlot(7)
+realTime = 240.5
+callbacks.onSimulationFrame()
+assert(installs == 7, "slot change did not restart the install schedule")
+local relaysBefore = #relayLines
+realTime = 241.0
+callbacks.onSimulationFrame()
+assert(#relayLines == relaysBefore + 1, "state relay polling stopped under the backoff")
+net.dostring_in = priorDostring
 
 print("PASS DCS AI Pilot mission hook mock runtime")

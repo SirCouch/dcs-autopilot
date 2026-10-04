@@ -65,6 +65,7 @@ def encode_authority_packet(
             "throttle": round(ack.throttle, 3),
             "gear_down": ack.gear_down,
             "wheel_brake": ack.wheel_brake,
+            "fault": ack.fault,
         },
         "aircraft": None if telemetry is None else telemetry.aircraft,
         "telemetry": None if telemetry is None else telemetry.planner_payload(),
