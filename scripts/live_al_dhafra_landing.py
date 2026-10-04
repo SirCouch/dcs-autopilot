@@ -90,7 +90,7 @@ def run(
     *,
     airbase: str = "",
     runway: str = "",
-    traffic_side: str = "left",
+    traffic_side: str = "auto",
     reset_after: bool = False,
     resume_before: bool = False,
     trace: bool = False,
@@ -227,7 +227,7 @@ if __name__ == "__main__":
     parser.add_argument("--confirmation")
     parser.add_argument("--airbase", default="")
     parser.add_argument("--runway", default="")
-    parser.add_argument("--traffic-side", choices=("left", "right"), default="left")
+    parser.add_argument("--traffic-side", choices=("auto", "left", "right"), default="auto")
     parser.add_argument(
         "--resume-before", action="store_true",
         help="resume a restored paused cockpit locally, then pause again when the runner ends",

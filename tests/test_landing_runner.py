@@ -136,7 +136,7 @@ class LandingRunnerTests(unittest.TestCase):
             result = runner.run(True, ARM_CONFIRMATION, airbase="Test Airport", runway="27")
         self.assertEqual(result, 2)
         session.land_at_airport.assert_called_once_with(
-            ARM_CONFIRMATION, "Test Airport", "27", "left"
+            ARM_CONFIRMATION, "Test Airport", "27", "auto"
         )
         # A zoom through the old 800-ft gate must remain under session control.
         session.disarm.assert_not_called()
@@ -233,7 +233,7 @@ class LandingRunnerTests(unittest.TestCase):
             patch.object(runner, "emit"),
         ):
             self.assertEqual(runner.run(False), 0)
-        session.prepare_overhead_recovery.assert_called_once_with("", "", "left")
+        session.prepare_overhead_recovery.assert_called_once_with("", "", "auto")
         session.land_at_airport.assert_not_called()
         session.arm.assert_not_called()
         session.stop.assert_called_once()

@@ -145,7 +145,7 @@ class MCPServerTests(unittest.TestCase):
 
     def test_one_action_landing_defaults_to_live_nearest_runway(self) -> None:
         self.assertTrue(mcp_server.land_at_airport("ARM DCS AI PILOT")["armed"])
-        self.assertEqual(self.session.calls[-1], ("land", "ARM DCS AI PILOT", "", "", "left"))
+        self.assertEqual(self.session.calls[-1], ("land", "ARM DCS AI PILOT", "", "", "auto"))
 
     def test_refueling_preparation_defaults_to_bounded_precontact_and_never_arms(self):
         self.assertFalse(mcp_server.prepare_refueling_profile("Arco")["armed"])

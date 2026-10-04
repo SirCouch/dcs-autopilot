@@ -29,6 +29,7 @@ from .mission import (
     runway_situation,
 )
 from .models import AxisCommand, FlightDirective, Telemetry, clamp
+from .runway_suitability import runway_rejection
 from .safety import SafetyGate, TargetLimits
 
 PROFILE_NAME = "DCS runway recovery + F-16 overhead landing"
@@ -99,12 +100,6 @@ def _threshold_distance(entry: RunwayCatalogEntry, north_m: float, east_m: float
     return math.hypot(entry.runway.threshold_x_m - north_m, entry.runway.threshold_z_m - east_m)
 
 
-def _wind_limits_text(entry: RunwayCatalogEntry) -> str:
-    wind = entry.wind_components_kts()
-    assert wind is not None
-    return f"{entry.runway.designator}: headwind {wind[0]:.0f} kt, crosswind {abs(wind[1]):.0f} kt"
-
-
 def select_runway(
     entries: tuple[RunwayCatalogEntry, ...],
     *,
@@ -114,13 +109,16 @@ def select_runway(
     designator: str = "",
     max_crosswind_kts: float = MAX_CROSSWIND_KTS,
     max_tailwind_kts: float = MAX_TAILWIND_KTS,
+    weight_lb: float | None = None,
 ) -> tuple[RunwayCatalogEntry, str]:
-    """Select a live runway anywhere in the catalogue, into wind when known.
+    """Select a usable live runway anywhere in the catalogue, into wind when known.
 
-    With no airbase, the nearest airbase is used. With no designator, the
-    direction with the most headwind inside the crosswind and tailwind limits
-    is chosen. A runway outside those limits is refused rather than flown, even
-    when requested by name. Without wind data, the nearest threshold is chosen.
+    With no airbase, the nearest airbase is used. Each landing direction must
+    be within the crosswind and tailwind limits, leave room to stop, and have
+    pattern-area terrain clearance on at least one side. Unusable runways are
+    refused with reasons, even when requested by name. Among usable
+    directions, the most headwind wins; without wind data, the nearest
+    threshold wins.
     """
 
     candidates = list(entries)
@@ -189,20 +187,26 @@ def select_runway(
             if entry.runway.airbase.casefold() == nearest.runway.airbase.casefold()
         ]
 
+    acceptable = []
+    rejections = []
+    for entry in candidates:
+        reason = runway_rejection(
+            entry,
+            weight_lb=weight_lb,
+            max_crosswind_kts=max_crosswind_kts,
+            max_tailwind_kts=max_tailwind_kts,
+        )
+        if reason is None:
+            acceptable.append(entry)
+        else:
+            rejections.append(f"{entry.runway.designator}: {reason}")
+    if not acceptable:
+        raise ValueError(
+            f"no usable runway at {candidates[0].runway.airbase} ({'; '.join(rejections)})"
+        )
+    candidates = acceptable
     wind_known = all(entry.wind_components_kts() is not None for entry in candidates)
     if wind_known:
-        acceptable = []
-        for entry in candidates:
-            headwind, crosswind = entry.wind_components_kts() or (0.0, 0.0)
-            if headwind >= -max_tailwind_kts and abs(crosswind) <= max_crosswind_kts:
-                acceptable.append(entry)
-        if not acceptable:
-            detail = "; ".join(_wind_limits_text(entry) for entry in candidates)
-            raise ValueError(
-                f"no runway at {candidates[0].runway.airbase} is within the "
-                f"{max_crosswind_kts:.0f}-kt crosswind and {max_tailwind_kts:.0f}-kt "
-                f"tailwind limits ({detail})"
-            )
         best = max((entry.wind_components_kts() or (0.0, 0.0))[0] for entry in acceptable)
         candidates = [
             entry for entry in acceptable

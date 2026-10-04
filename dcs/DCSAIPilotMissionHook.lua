@@ -88,6 +88,53 @@ local function terrainHeight(north, east)
     return nil
 end
 
+-- Highest terrain (m MSL) on each side of a landing direction, sampled where
+-- an overhead pattern flies: 0.7 and 1.4 NM abeam, from 1.5 NM before the
+-- threshold to 1 NM past the far end. Cached per direction for the mission,
+-- because terrain never moves. A side is nil when any sample is unknown.
+DCSAIPilotRunwayTerrain = DCSAIPilotRunwayTerrain or {}
+local TerrainCache = DCSAIPilotRunwayTerrain
+local PATTERN_NM = 1852
+
+local function patternTerrain(runway)
+    local threshold = runway and runway.threshold
+    local heading = tonumber(runway and runway.heading_deg)
+    if not threshold or not threshold.x or not threshold.z or not heading then
+        return {}
+    end
+    local key = tostring(runway.airbase) .. "|" .. tostring(runway.name) .. "|"
+        .. tostring(math.floor(heading * 10 + 0.5))
+    if TerrainCache[key] then
+        return TerrainCache[key]
+    end
+    local length = tonumber(runway.length_m) or 0
+    local radians = math.rad(heading)
+    local forwardX, forwardZ = math.cos(radians), math.sin(radians)
+    local rightX, rightZ = -math.sin(radians), math.cos(radians)
+    local result = {}
+    for _, side in ipairs({ { name = "left", sign = -1 }, { name = "right", sign = 1 } }) do
+        local highest, known = -1e9, true
+        for _, along in ipairs({ -1.5 * PATTERN_NM, 0, length, length + PATTERN_NM }) do
+            for _, lateral in ipairs({ 0.7 * PATTERN_NM, 1.4 * PATTERN_NM }) do
+                local height = terrainHeight(
+                    threshold.x + forwardX * along + side.sign * rightX * lateral,
+                    threshold.z + forwardZ * along + side.sign * rightZ * lateral
+                )
+                if height == nil then
+                    known = false
+                elseif height > highest then
+                    highest = height
+                end
+            end
+        end
+        if known then
+            result[side.name] = highest
+        end
+    end
+    TerrainCache[key] = result
+    return result
+end
+
 -- Wind 10 m above the threshold as a world-frame velocity (the direction the
 -- air moves toward), or nil when this build has no atmosphere API.
 local function windAt(runway)
@@ -345,8 +392,11 @@ local function rowComponent(value)
     return text
 end
 
--- Twelve geometry columns (unchanged since v5), then wind north/east in m/s.
+-- Twelve geometry columns (unchanged since v5), then wind north/east in m/s,
+-- then the highest pattern-area terrain left and right of the landing
+-- direction in m MSL.
 local function runwayRow(runway, wind, source)
+    local terrain = patternTerrain(runway)
     return table.concat({
         rowComponent(runway.airbase),
         rowComponent(runway.name),
@@ -362,6 +412,8 @@ local function runwayRow(runway, wind, source)
         rowComponent(runway.source or source),
         rowComponent(wind and wind.x),
         rowComponent(wind and wind.z),
+        rowComponent(terrain.left),
+        rowComponent(terrain.right),
     }, ",")
 end
 

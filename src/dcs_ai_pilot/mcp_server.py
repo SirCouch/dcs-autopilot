@@ -241,7 +241,7 @@ def prepare_93rd_landing_profile(traffic_side: str = "left") -> dict[str, Any]:
 def prepare_overhead_recovery(
     airbase: str = "",
     runway_designator: str = "",
-    traffic_side: str = "left",
+    traffic_side: str = "auto",
 ) -> dict[str, Any]:
     """Prepare, but do not arm, recovery to a live DCS runway and overhead break.
 
@@ -250,8 +250,11 @@ def prepare_overhead_recovery(
     ``.miz``. An empty airbase selects the nearest one. An empty runway selects
     the direction with the most headwind within 15 kt crosswind and 5 kt
     tailwind; a runway outside those limits is refused. Without wind data the
-    nearest threshold is used. Live DCS runway geometry works across terrains;
-    bundled map data is optional location context.
+    nearest threshold is used. A runway must also leave room to stop and clear
+    pattern-area terrain on at least one side. ``traffic_side`` ``auto`` picks
+    the side clear of terrain and away from a parallel runway; an explicit
+    side is still checked against terrain. Live DCS runway geometry works
+    across terrains; bundled map data is optional location context.
     """
 
     return _require_session().prepare_overhead_recovery(
@@ -274,7 +277,7 @@ def land_at_airport(
     confirmation: str,
     airbase: str = "",
     runway_designator: str = "",
-    traffic_side: str = "left",
+    traffic_side: str = "auto",
 ) -> dict[str, Any]:
     """Select a live runway, prepare its overhead recovery, and arm in one action.
 

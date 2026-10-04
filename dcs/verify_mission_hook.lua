@@ -69,6 +69,10 @@ missionScriptEnvironment.atmosphere = {
 }
 missionScriptEnvironment.land = {
     getHeight = function(point)
+        -- A 900.5 m ridge just south of Far Field 01 (north 120000, east 300000).
+        if point.x > 110000 and point.x < 119500 and math.abs(point.y - 300000) < 6000 then
+            return 900.5
+        end
         return 15.0 + (point.x + point.y) * 0.000001
     end,
 }
@@ -271,6 +275,12 @@ assert(not string.find(directoryText, "|runway_31=", 1, true), "directory row ov
 assert(string.find(directoryText, "Far Field 14,09,90", 1, true), "distant field missing")
 assert(string.find(directoryText, "Far Field 14,27,270", 1, true), "reciprocal missing")
 assert(string.find(directoryText, ",DCS_API,-5.5,2.25", 1, true), "directory wind missing")
+-- Pattern terrain: runway 09 lands east, so the southern ridge is on its right
+-- and on the left of the reciprocal 27.
+assert(string.find(directoryText, "Far Field 01,09,90[^|]-,DCS_API,%-5%.5,2%.25,15%.[%d]+,900%.5"),
+    "right-side pattern terrain missing")
+assert(string.find(directoryText, "Far Field 01,27,270[^|]-,DCS_API,%-5%.5,2%.25,900%.5,15%.[%d]+"),
+    "left-side pattern terrain missing")
 assert(scriptingCalls >= 2, "return-discarding scripting path was not exercised")
 assert(missionCalls >= 1, "mission compatibility dispatch was not exercised")
 assert(maximumCallLength < 4096, "bridge injection exceeded DCS's safe call size")

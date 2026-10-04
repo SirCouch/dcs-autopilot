@@ -152,6 +152,10 @@ class RunwayCatalogEntry:
     # moves toward), from hook v6. None when the hook or DCS build cannot say.
     wind_north_mps: float | None = None
     wind_east_mps: float | None = None
+    # Highest terrain (m MSL) in the overhead-pattern area left and right of
+    # this landing direction, from hook v6. None when unknown.
+    terrain_left_m: float | None = None
+    terrain_right_m: float | None = None
 
     @property
     def key(self) -> tuple[str, str, int]:
@@ -203,10 +207,14 @@ def _optional_number(value: str) -> float | None:
 
 
 def parse_runway_row(encoded: str, *, default_source: str = "DCS_API") -> RunwayCatalogEntry | None:
-    """Parse one hook runway row: 12 geometry columns, plus wind from hook v6."""
+    """Parse one hook runway row.
+
+    Twelve geometry columns (hook v5), then from hook v6 the threshold wind
+    (north, east m/s) and the highest pattern-area terrain (left, right m MSL).
+    """
 
     values = [unquote(value) for value in encoded.split(",")]
-    if len(values) not in (12, 14):
+    if len(values) not in (12, 14, 16):
         return None
     (
         airbase,
@@ -231,10 +239,13 @@ def parse_runway_row(encoded: str, *, default_source: str = "DCS_API") -> Runway
     heading, width, usable, north, elevation, east = required
     assert heading is not None
     wind_north = wind_east = None
-    if len(values) == 14:
+    if len(values) >= 14:
         wind_north, wind_east = _optional_number(values[12]), _optional_number(values[13])
         if wind_north is None or wind_east is None:
             wind_north = wind_east = None
+    terrain_left = terrain_right = None
+    if len(values) == 16:
+        terrain_left, terrain_right = _optional_number(values[14]), _optional_number(values[15])
     try:
         runway = Runway(
             airbase=airbase or "Unknown",
@@ -256,6 +267,8 @@ def parse_runway_row(encoded: str, *, default_source: str = "DCS_API") -> Runway
         source=source or default_source,
         wind_north_mps=wind_north,
         wind_east_mps=wind_east,
+        terrain_left_m=terrain_left,
+        terrain_right_m=terrain_right,
     )
 
 

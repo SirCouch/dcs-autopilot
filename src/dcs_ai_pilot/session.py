@@ -45,6 +45,7 @@ from .refueling_control import RefuelingConfig
 from .refueling_feed import RefuelingFeed
 from .refueling_profile import RefuelingProfile
 from .refueling_setup import RefuelingSetupClient
+from .runway_suitability import choose_traffic_side
 from .safety import SafetyGate
 from .theater import detect_theater_map
 
@@ -288,7 +289,7 @@ class FlightSession:
         self,
         airbase: str = "",
         runway_designator: str = "",
-        traffic_side: str = "left",
+        traffic_side: str = "auto",
     ) -> dict[str, Any]:
         """Prepare recovery from live runway geometry on any DCS terrain."""
 
@@ -302,8 +303,8 @@ class FlightSession:
                 raise FlightSessionError(
                     "cancel the prepared trainer landing profile before runway recovery"
                 )
-            if traffic_side not in {"left", "right"}:
-                raise FlightSessionError("traffic_side must be 'left' or 'right'")
+            if traffic_side not in {"auto", "left", "right"}:
+                raise FlightSessionError("traffic_side must be 'auto', 'left' or 'right'")
             mission = self._require_fresh_mission_locked(now)
             if telemetry.position_m is None or telemetry.altitude_ft is None:
                 raise FlightSessionError("runway recovery requires ownship position and altitude")
@@ -331,8 +332,12 @@ class FlightSession:
                     airbase=airbase,
                     designator=runway_designator,
                 )
+                traffic_side, side_basis = choose_traffic_side(
+                    selected, tuple(catalog), traffic_side
+                )
             except ValueError as exc:
                 raise FlightSessionError(str(exc)) from exc
+            basis = f"{basis}; {traffic_side} traffic: {side_basis}"
 
             self._recovery_profile = RunwayRecoveryExecutor(
                 selected.runway,
@@ -354,7 +359,7 @@ class FlightSession:
         confirmation: str,
         airbase: str = "",
         runway_designator: str = "",
-        traffic_side: str = "left",
+        traffic_side: str = "auto",
     ) -> dict[str, Any]:
         """Select, prepare, and arm one runway recovery under a single lock."""
 

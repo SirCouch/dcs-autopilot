@@ -87,14 +87,16 @@ already follow this pattern.
   - Read wind at the threshold (`atmosphere.getWind` in the hook).
   - Choose the runway by headwind, with crosswind and tailwind limits.
   - Report "no suitable runway" instead of guessing.
-- [ ] **Runway suitability.**
+- [x] **Runway suitability** (stopping distance from the controller's own touchdown
+  and braking model; offline).
   - Estimate F-16 landing distance from weight (existing AoA weight estimate),
     density altitude and slope, against the available length.
   - Reject unsuitable fields with a reason.
   - Unknown displaced threshold gives a conservative aim point.
   - [x] A missing `land.getHeight` becomes an error, not 0 (the runway is dropped).
-- [ ] **Traffic side.** Choose it from terrain and parallel runways. Default to
-  left only when there is no information.
+- [x] **Traffic side.** Choose it from terrain and parallel runways. Default to
+  left only when there is no information. (Hook v6 samples pattern-area terrain;
+  `auto` is now the default; an explicit side is still checked against terrain.)
 - [ ] **Height references.**
   - Pattern and approach gates use height above threshold. The current gates are
     radar AGL: arming 1,000–2,500 ft, SHORT_FINAL 150 ft, flare 50 ft and the
