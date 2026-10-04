@@ -18,6 +18,7 @@ from .models import (
     clamp,
     wrap_radians,
 )
+from .pid import PID, PIDGains
 from .safety import SafetyGate
 
 
@@ -33,8 +34,14 @@ class ControllerConfig:
     vertical_speed_gain: float = 0.055
     pitch_gain: float = 1.2
     pitch_rate_damping: float = 0.0
+    # The trim is only the speed integrator's starting point. The integral
+    # learns the throttle this jet needs today (weight, loadout, density
+    # altitude). With proportional-only control, the identified V6/V11 jets
+    # need 0.32/0.48 at 270 KIAS and settled 37/17 kt fast. The 0.03/0.002
+    # pair comes from the offline sweep in .lab/pid.
     throttle_trim: float = 0.62
-    throttle_speed_gain: float = 0.012
+    throttle_speed_gain: float = 0.03
+    throttle_speed_integral_gain: float = 0.002
     pitch_slew_per_s: float = 0.9
     roll_slew_per_s: float = 0.45
     throttle_slew_per_s: float = 0.35
@@ -52,11 +59,21 @@ class FlightController:
         self._previous = AxisCommand(throttle=self.config.throttle_trim)
         self._previous_pitch_rad: float | None = None
         self._pitch_rate_rps = 0.0
+        trim = self.config.throttle_trim
+        self._speed_pid = PID(PIDGains(
+            kp=self.config.throttle_speed_gain,
+            ki=self.config.throttle_speed_integral_gain,
+            output_min=0.0,
+            output_max=1.0,
+            integral_min=-trim,
+            integral_max=1.0 - trim,
+        ))
 
     def reset(self) -> None:
         self._previous = AxisCommand(throttle=self.config.throttle_trim)
         self._previous_pitch_rad = None
         self._pitch_rate_rps = 0.0
+        self._speed_pid.reset()
 
     def update(
         self,
@@ -144,11 +161,10 @@ class FlightController:
         )
 
         target_speed_mps = directive.airspeed_kts / MPS_TO_KNOTS
-        throttle = clamp(
-            self.config.throttle_trim
-            + (target_speed_mps - telemetry.ias_mps) * self.config.throttle_speed_gain,
-            0.0,
-            1.0,
+        throttle = self._speed_pid.update(
+            target_speed_mps - telemetry.ias_mps,
+            dt=dt,
+            feedforward=self.config.throttle_trim,
         )
 
         requested = AxisCommand(pitch=pitch, roll=roll, rudder=0.0, throttle=throttle)

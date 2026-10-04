@@ -258,6 +258,9 @@ class RunwayRecoveryExecutor:
                 pitch_rate_damping=3.0,
                 throttle_trim=0.60,
                 throttle_speed_gain=0.015,
+                # Proportional-only, as live-flown, until learned trim is
+                # evaluated for recovery (planning/todo.md, phase 2).
+                throttle_speed_integral_gain=0.0,
                 # At -1,960 fpm on startup, the old 0.8/s ramp reached
                 # useful lift only after sink crossed 2,360 fpm. Retain
                 # pitch-rate damping while building the bounded command sooner.

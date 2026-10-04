@@ -1,7 +1,7 @@
 # Plan: a self-contained AI pilot for any airfield, runway, tanker and mission
 
-Status: proposed on 2026-10-04 and awaiting the user's approval. Nothing below is
-implemented yet.
+Status: approved on 2026-10-04 (branch `portable-pilot`; landing track first; JEV
+as shadow advisor only). Progress is ticked below.
 
 ## Goal
 
@@ -41,8 +41,8 @@ already follow this pattern.
 
 ## Phase 0: safety net (offline)
 
-- [ ] Decide how to handle the large uncommitted working tree before any `src/`
-  edit (needs the user).
+- [x] Decide how to handle the large uncommitted working tree: baseline commit
+  `b36c38e` on `portable-pilot`, 431 tests passing.
 - [ ] Portable scenario generator for tests:
   - runways from every installed theatre, covering elevations −100 to 4,500 m,
     lengths, widths, slopes and wind (head, cross, tail);
@@ -53,11 +53,12 @@ already follow this pattern.
 
 ## Phase 1: portable flying (PID, from `.lab/pid`)
 
-- [ ] Promote `.lab/pid/pid.py` to `src/dcs_ai_pilot/pid.py` with unit tests:
+- [x] Promote `.lab/pid/pid.py` to `src/dcs_ai_pilot/pid.py` with unit tests:
   - anti-windup;
   - bumpless gain change;
   - derivative on the measurement.
-- [ ] PI throttle in FlightController.
+- [x] PI throttle in FlightController (cruise only; landing and recovery are pinned
+  to proportional-only until they are evaluated).
   - Offline result: removes the 17–37 kt steady-state speed error on the
     identified jets.
   - The trim becomes the integrator's initial value.
