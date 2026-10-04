@@ -43,6 +43,7 @@ from .mission import (
     Runway,
     RunwayGeometry,
     RunwaySituation,
+    gate_height_ft,
     runway_geometry,
     runway_situation,
 )
@@ -772,7 +773,8 @@ class LandingProfileExecutor:
             )
             heading = (self.runway.heading_deg + intercept) % 360.0
             speed = self._final_approach_speed_target(telemetry, target_aoa)
-            agl_ft = None if telemetry.agl_m is None else telemetry.agl_m / FEET_TO_METERS
+            # Field-relative, not radar AGL: terrain under the jet must not move gates.
+            height_ft = gate_height_ft(self.runway, telemetry)
             heading_error = abs(
                 angle_diff(
                     heading if telemetry.heading_deg is None else telemetry.heading_deg,
@@ -786,8 +788,8 @@ class LandingProfileExecutor:
             # overshoot.  Keep turn authority until heading capture, then
             # taper quickly inside the last 15 degrees.
             needs_capture_authority = (
-                agl_ft is not None
-                and agl_ft > 300.0
+                height_ft is not None
+                and height_ft > 300.0
                 and (
                     heading_error > 8.0
                     or abs(geometry.lateral_m) > self.runway.width_m * 0.5
@@ -805,7 +807,7 @@ class LandingProfileExecutor:
                 )
             else:
                 max_bank = 15.0
-            if agl_ft is not None and agl_ft <= GO_AROUND_GATE_AGL_FT:
+            if height_ft is not None and height_ft <= GO_AROUND_GATE_AGL_FT:
                 # A valid rollout must not immediately command a 45-degree
                 # recapture below the final phase's 25-degree stability gate.
                 # Leave five degrees for the measured roll response.
@@ -824,9 +826,9 @@ class LandingProfileExecutor:
             )
             if phase == "SHORT_FINAL":
                 stage = "SHORT_FINAL"
-            if agl_ft is not None and agl_ft <= 50.0:
+            if height_ft is not None and height_ft <= 50.0:
                 stage = "FLARE"
-                flare_progress = clamp((50.0 - agl_ft) / 40.0, 0.0, 1.0)
+                flare_progress = clamp((50.0 - height_ft) / 40.0, 0.0, 1.0)
                 target_aoa = FINAL_TURN_AOA_DEG + (
                     TOUCHDOWN_TARGET_AOA_DEG - FINAL_TURN_AOA_DEG
                 ) * flare_progress
@@ -906,7 +908,8 @@ class LandingProfileExecutor:
         ):
             self._break_peak_established = True
 
-        agl_ft = None if telemetry.agl_m is None else telemetry.agl_m / FEET_TO_METERS
+        # Field-relative, not radar AGL: terrain under the jet must not move gates.
+        height_ft = gate_height_ft(self.runway, telemetry)
         vertical_speed_fpm = (
             0.0
             if telemetry.vertical_speed_mps is None
@@ -914,7 +917,7 @@ class LandingProfileExecutor:
         )
         aoa_deg = None if telemetry.aoa_rad is None else math.degrees(telemetry.aoa_rad)
         altitude_protection_needed = (
-            (agl_ft is not None and agl_ft < BREAK_ALTITUDE_PROTECT_AGL_FT)
+            (height_ft is not None and height_ft < BREAK_ALTITUDE_PROTECT_AGL_FT)
             or vertical_speed_fpm < BREAK_ALTITUDE_PROTECT_SINK_FPM
             or (aoa_deg is not None and aoa_deg > BREAK_ALTITUDE_PROTECT_AOA_DEG)
         )
@@ -1249,7 +1252,8 @@ class LandingProfileExecutor:
             if telemetry.vertical_speed_mps is None
             else telemetry.vertical_speed_mps / FEET_TO_METERS * 60.0
         )
-        agl_ft = None if telemetry.agl_m is None else telemetry.agl_m / FEET_TO_METERS
+        # Field-relative, not radar AGL: terrain under the jet must not move gates.
+        height_ft = gate_height_ft(self.runway, telemetry)
         downwind_progress = (
             None
             if abs(geometry.lateral_m) < 1.0
@@ -1264,8 +1268,8 @@ class LandingProfileExecutor:
         )
         stable_final_fallback = (
             phase in {"FINAL", "SHORT_FINAL"}
-            and agl_ft is not None
-            and 100.0 <= agl_ft <= 600.0
+            and height_ft is not None
+            and 100.0 <= height_ft <= 600.0
             and bank_deg <= 5.0
             and -1_200.0 <= vertical_speed_fpm <= -100.0
         )
@@ -1346,8 +1350,8 @@ class LandingProfileExecutor:
             telemetry.aoa_rad is None
             or telemetry.bank_rad is None
             or abs(math.degrees(telemetry.bank_rad)) > 10.0
-            or telemetry.agl_m is None
-            or telemetry.agl_m <= 50.0 * FEET_TO_METERS
+            or (height_ft := gate_height_ft(self.runway, telemetry)) is None
+            or height_ft <= 50.0
         ):
             self._final_speed_aoa_deg = None
             return self._final_speed_kts
@@ -1396,9 +1400,11 @@ class LandingProfileExecutor:
         # Keep the original early-return and fallback ordering. The stored
         # reference is diagnostic context only, captured before target adaptation.
         self._last_guard_reference_kts = self._final_speed_kts
-        if phase not in APPROACH_PHASES or telemetry.agl_m is None:
+        # The stabilized-approach bands are heights above the runway, not radar
+        # AGL, so terrain before the threshold cannot loosen or tighten them.
+        agl_ft = gate_height_ft(self.runway, telemetry)
+        if phase not in APPROACH_PHASES or agl_ft is None:
             return None
-        agl_ft = telemetry.agl_m / FEET_TO_METERS
         missed = missed_intercept_reason(
             phase=phase, agl_ft=agl_ft, along_m=geometry.along_m,
             lateral_m=geometry.lateral_m, runway_width_m=self.runway.width_m,
@@ -1436,7 +1442,9 @@ class LandingProfileExecutor:
         if telemetry.aoa_rad is not None and math.degrees(telemetry.aoa_rad) > 14.0:
             pitch = min(pitch, 0.05)
         throttle = 1.0
-        agl_ft = 0.0 if telemetry.agl_m is None else telemetry.agl_m / FEET_TO_METERS
+        # Field-relative, not radar AGL: terrain under the jet must not move gates.
+        gate_ft = gate_height_ft(self.runway, telemetry)
+        height_ft = 0.0 if gate_ft is None else gate_ft
         climb_fpm = (
             0.0
             if telemetry.vertical_speed_mps is None
@@ -1468,9 +1476,9 @@ class LandingProfileExecutor:
         # Level-off must still engage while the climb-rate limiter is active.
         # The supervised 2026-09-05 run stayed near +4,800 fpm all the way to
         # the 3,000-ft circuit limit because an elif skipped this branch.
-        if agl_ft > GO_AROUND_LEVEL_OFF_START_AGL_FT:
+        if height_ft > GO_AROUND_LEVEL_OFF_START_AGL_FT:
             level_fraction = clamp(
-                (agl_ft - GO_AROUND_LEVEL_OFF_START_AGL_FT)
+                (height_ft - GO_AROUND_LEVEL_OFF_START_AGL_FT)
                 / (GO_AROUND_LEVEL_OFF_END_AGL_FT - GO_AROUND_LEVEL_OFF_START_AGL_FT),
                 0.0,
                 1.0,
@@ -1478,7 +1486,7 @@ class LandingProfileExecutor:
             pitch += level_fraction * (base.pitch - pitch)
             throttle += level_fraction * (base.throttle - throttle)
 
-        gear_up = climb_fpm > 0.0 and agl_ft >= 300.0
+        gear_up = climb_fpm > 0.0 and height_ft >= 300.0
         return AxisCommand(
             pitch=pitch,
             roll=base.roll,

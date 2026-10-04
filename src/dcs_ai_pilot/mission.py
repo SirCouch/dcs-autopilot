@@ -678,6 +678,31 @@ def runway_geometry(runway: Runway, telemetry: Telemetry) -> RunwayGeometry:
     )
 
 
+
+def height_above_runway_m(runway: Runway, telemetry: Telemetry) -> float | None:
+    """Height above the runway datum abeam the aircraft.
+
+    The datum is the threshold elevation before the runway, the surveyed
+    surface along it, and the far-end elevation beyond it. Pattern and
+    approach gates use this, not radar AGL. A ridge or valley under the
+    approach changes radar AGL but not where the runway is. Ground contact
+    and terrain protection still use radar AGL.
+    """
+
+    if telemetry.position_m is None:
+        return None
+    along = runway_geometry(runway, telemetry).along_m
+    return telemetry.position_m.y - runway.surface_elevation_m(along)
+
+
+def gate_height_ft(runway: Runway, telemetry: Telemetry) -> float | None:
+    """Field-relative gate height in feet, radar AGL only if position is missing."""
+
+    height = height_above_runway_m(runway, telemetry)
+    if height is None:
+        height = telemetry.agl_m
+    return None if height is None else height / FEET_TO_METERS
+
 def runway_situation(
     runway: Runway,
     telemetry: Telemetry,

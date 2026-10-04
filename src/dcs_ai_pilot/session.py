@@ -31,6 +31,7 @@ from .mission import (
     MissionState,
     Runway,
     RunwayCatalogEntry,
+    gate_height_ft,
     merged_catalog,
     parse_mission_state,
     runway_situation,
@@ -1283,7 +1284,8 @@ class FlightSession:
         ):
             return f"altitude fell below 820 ft AGL during {phase}"
         if phase == "UPWIND":
-            agl_ft = None if telemetry.agl_m is None else telemetry.agl_m * 3.2808398950131
+            # Circuit altitude is pattern geometry: height above the runway.
+            agl_ft = gate_height_ft(profile_runway, telemetry)
             if agl_ft is None or agl_ft > CIRCUIT_EXIT_ALTITUDE_AGL_FT:
                 return (
                     "UPWIND left the trainer's "

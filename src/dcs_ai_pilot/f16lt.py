@@ -5,7 +5,14 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from .mission import FEET_TO_METERS, NM_M, Runway, RunwayGeometry, runway_geometry
+from .mission import (
+    FEET_TO_METERS,
+    NM_M,
+    Runway,
+    RunwayGeometry,
+    gate_height_ft,
+    runway_geometry,
+)
 from .models import Telemetry
 
 F16LT_VERSION = "0.3.0"
@@ -238,7 +245,9 @@ class F16LTPhaseTracker:
     ) -> bool:
         track = self._ground_track_deg(telemetry)
         heading = telemetry.heading_deg
-        agl_ft = None if telemetry.agl_m is None else telemetry.agl_m / FEET_TO_METERS
+        # Height above the runway, not radar AGL: terrain under the initial
+        # must not move the arming window.
+        height_ft = gate_height_ft(self.runway, telemetry)
         vertical_speed_fpm = (
             None
             if telemetry.vertical_speed_mps is None
@@ -250,8 +259,8 @@ class F16LTPhaseTracker:
             and abs(angle_diff(track, self.runway.heading_deg)) <= ARM_TRACK_TOL_DEG
             and heading is not None
             and abs(angle_diff(heading, self.runway.heading_deg)) <= ARM_HEADING_TOL_DEG
-            and agl_ft is not None
-            and ARM_ALTITUDE_MIN_FT <= agl_ft <= ARM_ALTITUDE_MAX_FT
+            and height_ft is not None
+            and ARM_ALTITUDE_MIN_FT <= height_ft <= ARM_ALTITUDE_MAX_FT
             and vertical_speed_fpm is not None
             and abs(vertical_speed_fpm) <= ARM_VERTICAL_SPEED_LIMIT_FPM
             and telemetry.ias_kts is not None
@@ -269,7 +278,9 @@ class F16LTPhaseTracker:
         )
         bank_deg = math.degrees(telemetry.bank_rad or 0.0)
         vertical_speed_fpm = (telemetry.vertical_speed_mps or 0.0) / FEET_TO_METERS * 60.0
-        agl_ft = 0.0 if telemetry.agl_m is None else telemetry.agl_m / FEET_TO_METERS
+        # Height above the runway, not radar AGL (see gate_height_ft).
+        gate_ft = gate_height_ft(self.runway, telemetry)
+        height_ft = 0.0 if gate_ft is None else gate_ft
         ground_speed_kts = telemetry.ground_speed_kts or telemetry.ias_kts or 0.0
         model_time = telemetry.model_time
 
@@ -349,13 +360,13 @@ class F16LTPhaseTracker:
                 self._transition("FINAL", "grader centerline capture", model_time)
 
         elif self.phase in {"FINAL", "SHORT_FINAL"}:
-            if self.phase == "FINAL" and agl_ft <= SHORT_FINAL_AGL_FT:
+            if self.phase == "FINAL" and height_ft <= SHORT_FINAL_AGL_FT:
                 self._transition("SHORT_FINAL", "150 ft AGL sampling gate", model_time)
 
             if in_air is False and self._previous_in_air is not False:
                 self._touchdown_model_time = model_time
                 self._transition("TOUCHDOWN", "confirmed weight on wheels", model_time)
-            elif vertical_speed_fpm > 500.0 and agl_ft > 200.0:
+            elif vertical_speed_fpm > 500.0 and height_ft > 200.0:
                 self._state_hold_s += dt
                 if self._state_hold_s > 2.0:
                     self._transition("UPWIND", "go-around / low approach", model_time)
@@ -365,7 +376,7 @@ class F16LTPhaseTracker:
         elif self.phase == "TOUCHDOWN":
             if (
                 in_air is True
-                and agl_ft > CIRCUIT_TOUCH_AND_GO_CLIMB_FT
+                and height_ft > CIRCUIT_TOUCH_AND_GO_CLIMB_FT
                 and vertical_speed_fpm > 300.0
             ):
                 self._transition("UPWIND", "touch-and-go climb-out", model_time)
@@ -377,7 +388,7 @@ class F16LTPhaseTracker:
         elif self.phase == "ROLLOUT":
             if (
                 in_air is True
-                and agl_ft > CIRCUIT_TOUCH_AND_GO_CLIMB_FT
+                and height_ft > CIRCUIT_TOUCH_AND_GO_CLIMB_FT
                 and vertical_speed_fpm > 300.0
             ):
                 self._transition("UPWIND", "touch-and-go climb-out", model_time)

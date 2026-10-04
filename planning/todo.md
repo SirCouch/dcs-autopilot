@@ -97,7 +97,8 @@ already follow this pattern.
 - [x] **Traffic side.** Choose it from terrain and parallel runways. Default to
   left only when there is no information. (Hook v6 samples pattern-area terrain;
   `auto` is now the default; an explicit side is still checked against terrain.)
-- [ ] **Height references.**
+- [x] **Height references.** Done through `mission.gate_height_ft`, used by the tracker,
+  the landing gates, the session's upwind limit and the JEV facts layer.
   - Pattern and approach gates use height above threshold. The current gates are
     radar AGL: arming 1,000–2,500 ft, SHORT_FINAL 150 ft, flare 50 ft and the
     stabilized-approach table.

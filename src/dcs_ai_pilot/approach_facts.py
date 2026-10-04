@@ -225,11 +225,16 @@ def build_facts(history: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         common.append("missing_history_gear_state")
     reference = _finite(context.get("stabilized_reference_kts"))
     agl = current_values["altitude_ft_agl"]
-    limits = final_limits(_text(context.get("trainer_phase")), agl, reference)
+    # Choose the band by height above the runway, as the controller does;
+    # terrain AGL is only a fallback and stays reported separately.
+    gate_height = current_values["height_above_threshold_ft"]
+    if gate_height is None:
+        gate_height = agl
+    limits = final_limits(_text(context.get("trainer_phase")), gate_height, reference)
     if limits is not None and reference is None:
         common.append("missing_stabilized_reference")
     gate_id = limits.gate_id if limits else (
-        "above_500_ft" if agl is not None and agl > 500 else "not_applicable"
+        "above_500_ft" if gate_height is not None and gate_height > 500 else "not_applicable"
     )
     common.extend(f"missing_or_invalid_{key}" for key in ("altitude_ft_agl",)
                   if any(row.get(key) is None for row in values) or not values)

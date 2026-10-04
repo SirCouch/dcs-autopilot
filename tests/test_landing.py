@@ -5,7 +5,12 @@ import statistics
 import unittest
 from dataclasses import replace
 
-from dcs_ai_pilot.f16lt import angle_diff, final_entry_gate_met, on_speed_cas_kts
+from dcs_ai_pilot.f16lt import (
+    F16LTPhaseTracker,
+    angle_diff,
+    final_entry_gate_met,
+    on_speed_cas_kts,
+)
 from dcs_ai_pilot.landing import LandingProfileExecutor
 from dcs_ai_pilot.mission import NM_M, MissionState, Runway, runway_geometry
 from dcs_ai_pilot.models import MPS_TO_KNOTS, AxisCommand, Telemetry, Vec3, clamp, wrap_radians
@@ -991,6 +996,31 @@ class LandingProfileTests(unittest.TestCase):
         assert heavy_on_speed is not None
         self.assertGreater(heavy_on_speed, human_maximum)
         self.assertAlmostEqual(profile._final_speed_ceiling_kts(11.0), heavy_on_speed)
+
+    def test_approach_gates_use_height_above_the_runway_not_terrain(self) -> None:
+        """A ridge under final must not flare the jet; a valley must not hide short final."""
+
+        # 350 ft above the runway, 2 km out, over a ridge that leaves 40 ft of radar AGL.
+        over_ridge = replace(
+            telemetry(along_m=-2_000, lateral_m=0, heading_deg=0, ias_kts=160,
+                      agl_ft=350, aoa_deg=13.0),
+            agl_m=40.0 * 0.3048,
+        )
+        guidance = LandingProfileExecutor(RUNWAY).guidance(over_ridge, mission("FINAL"))
+        self.assertEqual(guidance.control_stage, "FINAL")
+        self.assertIsNone(guidance.go_around_reason)
+
+        tracker = F16LTPhaseTracker(RUNWAY)
+        tracker.phase = "FINAL"
+        self.assertEqual(tracker.update(over_ridge, in_air=True), "FINAL")
+
+        # 100 ft above the runway over a valley that shows 600 ft of radar AGL.
+        over_valley = replace(
+            telemetry(along_m=-300, lateral_m=0, heading_deg=0, ias_kts=150,
+                      agl_ft=100, aoa_deg=13.0),
+            agl_m=600.0 * 0.3048,
+        )
+        self.assertEqual(tracker.update(over_valley, in_air=True), "SHORT_FINAL")
 
     def test_final_uses_glidepath_feedforward_and_stronger_lineup(self) -> None:
         profile = LandingProfileExecutor(RUNWAY)
