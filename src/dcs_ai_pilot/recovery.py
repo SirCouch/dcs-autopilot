@@ -41,6 +41,13 @@ RECOVERY_AIRSPEED_KTS = 320.0
 RECOVERY_MAX_BANK_DEG = 25.0
 DEBRIEF_ROLLOUT_MAX_SECONDS = 60.0
 DEBRIEF_ROLLOUT_SOURCE = "DCS export ground rollout after live F16LT debrief"
+LIVE_LOSS_MIRROR_SOURCE = "DCS export F16LT v0.3.0 phase mirror after live trainer state was lost"
+# Airborne pattern phases in which the synchronized mirror may continue if the
+# optional trainer's state disappears. Ground phases keep their stricter
+# debrief handoff, and UPWIND keeps the trainer's go-around semantics.
+LIVE_LOSS_CONTINUABLE_PHASES = frozenset({
+    "ARMING", "INITIAL", "BREAK", "DOWNWIND", "PERCH", "FINAL_TURN", "FINAL", "SHORT_FINAL",
+})
 
 
 def normalized_airfield_name(value: str) -> str:
@@ -572,6 +579,12 @@ class RunwayRecoveryExecutor:
             self._phase_source = "live F16LT v0.3.0 mission state"
             if advance:
                 in_air = self._contact_detector.update(telemetry)
+                # Keep the mirror consuming samples and aligned to the trainer.
+                self._phase_tracker.update(
+                    telemetry,
+                    in_air=in_air if live.ownship_in_air is None else live.ownship_in_air,
+                )
+                self._phase_tracker.synchronize(live.phase, telemetry.model_time)
                 identity = self._mission_identity(live)
                 live_runway = live.runway()
                 if (
@@ -590,6 +603,14 @@ class RunwayRecoveryExecutor:
                     self._debrief_rollout_time_s = telemetry.model_time
             return live
         if self._live_state_seen and self._pattern_committed:
+            if (
+                self._current_phase in LIVE_LOSS_CONTINUABLE_PHASES
+                and self._phase_tracker.phase == self._current_phase
+            ):
+                # The trainer is an optional enrichment: the synchronized mirror
+                # continues this airborne pattern from the same phase.
+                self._phase_source = LIVE_LOSS_MIRROR_SOURCE
+                return self._mirrored_mission(telemetry, mission, advance=advance)
             raise ValueError(
                 "matching live F16LT state disappeared during the committed pattern"
             )

@@ -14,6 +14,7 @@ from dcs_ai_pilot.mission import (
 from dcs_ai_pilot.models import MPS_TO_KNOTS, FlightDirective, Telemetry, Vec3
 from dcs_ai_pilot.recovery import (
     DEBRIEF_ROLLOUT_SOURCE,
+    LIVE_LOSS_MIRROR_SOURCE,
     RunwayRecoveryExecutor,
     select_runway,
 )
@@ -386,7 +387,7 @@ class RunwayRecoveryTests(unittest.TestCase):
         self.assertIs(nearest.runway, reciprocal)
         self.assertIn("nearest", nearest_basis)
 
-    def test_live_phase_handoff_is_guarded_and_cannot_silently_disappear(self) -> None:
+    def test_live_phase_handoff_is_guarded_and_survives_losing_the_trainer(self) -> None:
         state = SimState(
             heading_rad=RUNWAY.heading_rad,
             altitude_m=1_500.0 * 0.3048,
@@ -413,8 +414,12 @@ class RunwayRecoveryTests(unittest.TestCase):
         executor.reset()
         executor.update(sample, live_mission("INITIAL"), dt=0.05)
         self.assertEqual(executor.current_phase, "INITIAL")
-        with self.assertRaisesRegex(ValueError, "live F16LT state disappeared"):
-            executor.update(sample, inactive_mission(2), dt=0.05)
+        # The trainer is optional: losing it mid-pattern continues on the
+        # synchronized local mirror from the same phase instead of faulting.
+        executor.update(sample, inactive_mission(2), dt=0.05)
+        self.assertEqual(executor.current_phase, "INITIAL")
+        assert executor.last_guidance is not None
+        self.assertEqual(executor.last_guidance.phase_source, LIVE_LOSS_MIRROR_SOURCE)
 
     def test_offline_simulator_captures_initial_without_f16lt_miz(self) -> None:
         heading = RUNWAY.heading_rad

@@ -13,7 +13,8 @@ from typing import Any
 from .landing_policy import LANDING_POLICY_VERSION, final_limits
 
 FACTS_SCHEMA_VERSION = "approach-facts-v1"
-SUPPORTED_PROFILE = "93rd-F16-LT-PG"
+# The generic overhead profile, plus the name recorded before 2026-10-04.
+SUPPORTED_PROFILES = frozenset({"F16-OVERHEAD", "93rd-F16-LT-PG"})
 SUPPORTED_STAGES = frozenset({"FINAL_TURN", "FINAL", "SHORT_FINAL", "FLARE"})
 SUPPORTED_PHASES = frozenset({"PERCH", "FINAL_TURN", "FINAL", "SHORT_FINAL"})
 UNITS = {"altitude": "ft", "airspeed": "kt", "angles": "deg"}
@@ -151,7 +152,7 @@ def build_facts(history: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         common.append("empty_history")
     if not context:
         common.append("missing_authoritative_context")
-    if context.get("profile") != SUPPORTED_PROFILE:
+    if context.get("profile") not in SUPPORTED_PROFILES:
         common.append("unsupported_profile")
     if context.get("policy_version") != LANDING_POLICY_VERSION:
         common.append("unsupported_policy_version")

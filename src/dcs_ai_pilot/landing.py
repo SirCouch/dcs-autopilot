@@ -29,6 +29,7 @@ from .f16lt import (
     on_speed_cas_kts,
 )
 from .human_landings import DEFAULT_HUMAN_LANDING_REFERENCE, HumanLandingReference
+from .landing_decisions import LandingFacts, go_around_decision, rules_summary
 from .landing_policy import (
     APPROACH_PHASES,
     GO_AROUND_GATE_AGL_FT,
@@ -50,7 +51,8 @@ from .mission import (
 from .models import MPS_TO_KNOTS, AxisCommand, FlightDirective, Telemetry, clamp
 from .safety import SafetyGate, TargetLimits
 
-PROFILE_NAME = "93rd-F16-LT-PG"
+# Generic overhead profile; the 93rd F16LT trainer is an optional enrichment.
+PROFILE_NAME = "F16-OVERHEAD"
 GO_AROUND_LEVEL_OFF_START_AGL_FT = 1_000.0
 GO_AROUND_LEVEL_OFF_END_AGL_FT = 1_400.0
 GO_AROUND_RATE_LIMIT_START_FPM = 2_500.0
@@ -275,6 +277,7 @@ class LandingProfileExecutor:
         self._last_rollout_ground_time_s: float | None = None
         self._runway_braking_latched = False
         self._go_around_reason: str | None = None
+        self._go_around_rule: str | None = None
         self._last_guard_reference_kts: float | None = None
         self._last_guidance: LandingGuidance | None = None
         landing_safety = SafetyGate(
@@ -337,6 +340,7 @@ class LandingProfileExecutor:
         """Describe exact overlay authority and bounded human refinements."""
 
         return {
+            "go_around_rules": rules_summary(),
             "authority": {
                 "trainer": "F16LT v0.3.0 embedded grader",
                 "overlay": "f16_landing_grading_overlay.lua",
@@ -466,6 +470,7 @@ class LandingProfileExecutor:
         self._last_rollout_ground_time_s = None
         self._runway_braking_latched = False
         self._go_around_reason = None
+        self._go_around_rule = None
         self._last_guard_reference_kts = None
         self._last_guidance = None
 
@@ -557,15 +562,20 @@ class LandingProfileExecutor:
         geometry = situation.geometry
         phase = mission.phase
         self._observe_landing_weight(telemetry, mission, phase, geometry)
-        if (
-            phase in {"TOUCHDOWN", "ROLLOUT", "DEBRIEF"}
-            and telemetry.agl_m is not None
-            and telemetry.agl_m > 20.0 * FEET_TO_METERS
-            and self._go_around_reason is None
-        ):
+        # Always evaluated: it also records the speed reference for diagnostics.
+        stability_failure = self._unstable_final_reason(telemetry, geometry, phase)
+        if self._go_around_reason is None:
             # The grader's touch-and-go phase gate is later than the first
-            # clear airborne sample. Stop ground commands immediately.
-            self._go_around_reason = "aircraft became airborne after touchdown"
+            # clear airborne sample, so the bounce rule stops ground commands
+            # immediately. See landing_decisions.GO_AROUND_RULES.
+            decision = go_around_decision(LandingFacts(
+                phase=phase,
+                radar_agl_ft=None if telemetry.agl_m is None else telemetry.agl_m / FEET_TO_METERS,
+                approach_reached_final=self._final_speed_kts is not None,
+                unstable_final_reason=stability_failure,
+            ))
+            if decision is not None:
+                self._go_around_rule, self._go_around_reason = decision
         target_agl = PATTERN_ALTITUDE_AGL_FT
         target_aoa: float | None = None
         heading = self.runway.heading_deg
@@ -574,22 +584,6 @@ class LandingProfileExecutor:
         gear_down: bool | None = None
         wheel_brake = False
         stage = phase
-
-        if (
-            phase == "UPWIND"
-            and self._final_speed_kts is not None
-            and self._go_around_reason is None
-        ):
-            # F16LT uses UPWIND both after a pass that flew through its Initial
-            # gate and after a go-around/low approach or touch-and-go. A live
-            # session that has already reached FINAL must finish its safe
-            # climb-out and disarm; it must not unexpectedly begin another
-            # closed circuit under the original authorization.
-            self._go_around_reason = "trainer entered UPWIND after the approach"
-
-        stability_failure = self._unstable_final_reason(telemetry, geometry, phase)
-        if stability_failure is not None and self._go_around_reason is None:
-            self._go_around_reason = stability_failure
 
         if self._go_around_reason is not None:
             # A missed approach is a latched safety state. Keep flying the

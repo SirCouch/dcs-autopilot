@@ -104,7 +104,14 @@ already follow this pattern.
     stabilized-approach table.
   - Radar AGL is kept only for terrain-protection guards.
   - Add a typed field-relative height so the two cannot be mixed.
-- [ ] **Declarative landing decision table.**
+- [x] **Declarative landing decision table.**
+  - Go-around rules are now `landing_decisions.GO_AROUND_RULES`, with a test per row
+    and the table shown in status.
+  - Phase transitions stay as the tracker's mirrored grader gates, which are
+    runway-relative after the height change.
+  - The profile is renamed `F16-OVERHEAD`; the facts layer accepts the old name.
+  - Losing the trainer in an airborne pattern phase continues on the synchronized
+    mirror; ground phases keep the strict debrief handoff.
   - Express phase transitions and go-around gates as one runway-relative table,
     with tests for each row.
   - Rename the profile from `93rd-F16-LT-PG` to a generic overhead profile.

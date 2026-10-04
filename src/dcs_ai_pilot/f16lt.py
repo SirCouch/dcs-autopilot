@@ -167,6 +167,12 @@ class PhaseTransition:
     reason: str
 
 
+MIRRORED_PHASES = frozenset({
+    "SEARCH", "ARMING", "INITIAL", "BREAK", "DOWNWIND", "PERCH", "FINAL_TURN", "FINAL",
+    "SHORT_FINAL", "TOUCHDOWN", "ROLLOUT", "UPWIND", "DEBRIEF",
+})
+
+
 class F16LTPhaseTracker:
     """Mirror the embedded grader's OVERHEAD circuit phase transitions.
 
@@ -197,6 +203,17 @@ class F16LTPhaseTracker:
         self._phase_entered_model_time = model_time
         self._state_hold_s = 0.0
         self.last_transition = PhaseTransition(previous, phase, reason)
+
+    def synchronize(self, phase: str, model_time: float) -> None:
+        """Adopt the live grader's phase so this mirror can take over mid-pattern.
+
+        While the trainer is authoritative, the mirror still consumes every
+        sample but would drift from the trainer's phase. Syncing it keeps it
+        ready to continue from the same phase if the trainer state disappears.
+        """
+
+        if phase in MIRRORED_PHASES:
+            self._transition(phase, "synchronized to live F16LT state", model_time)
 
     def _reset_arm(self) -> None:
         self.arm_dwell_s = 0.0
