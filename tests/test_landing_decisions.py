@@ -45,9 +45,22 @@ class GoAroundRuleTests(unittest.TestCase):
                 )
         self.assertIsNone(go_around_decision(facts("DOWNWIND", unstable_final_reason=reason)))
 
+    def test_long_landing_goes_around_only_while_airborne_short_of_stopping_room(self) -> None:
+        self.assertIsNone(go_around_decision(facts(
+            "SHORT_FINAL", remaining_runway_m=2_000.0, stopping_distance_m=1_800.0)))
+        rule, reason = go_around_decision(facts(
+            "SHORT_FINAL", remaining_runway_m=1_500.0, stopping_distance_m=1_800.0))
+        self.assertEqual(rule, "long_landing")
+        self.assertIn("1500 m of runway left", reason)
+        # Before the threshold there is no remaining-runway fact; on the
+        # ground the jet is committed to stopping, so the rule does not apply.
+        self.assertIsNone(go_around_decision(facts("FINAL", stopping_distance_m=1_800.0)))
+        self.assertIsNone(go_around_decision(facts(
+            "ROLLOUT", remaining_runway_m=500.0, stopping_distance_m=1_800.0)))
+
     def test_rules_run_in_table_order_and_are_reported(self) -> None:
         self.assertEqual([rule.rule_id for rule in GO_AROUND_RULES],
-                         ["bounce", "upwind_after_final", "unstable_final"])
+                         ["bounce", "upwind_after_final", "long_landing", "unstable_final"])
         summary = rules_summary()
         self.assertEqual(len(summary), len(GO_AROUND_RULES))
         self.assertTrue(all(row["condition"] for row in summary))

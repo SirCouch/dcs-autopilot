@@ -880,7 +880,22 @@ class LandingProfileTests(unittest.TestCase):
         self.assertAlmostEqual(final.geometry.glidepath_deg, 2.17, delta=0.1)
         self.assertAlmostEqual(final.target_agl_ft, 265, delta=2)
 
+        # Past the aim point but with room to stop, the target clamps to 35 ft.
         past_threshold = profile.guidance(
+            telemetry(
+                along_m=1_000,
+                lateral_m=0,
+                heading_deg=0,
+                ias_kts=160,
+                agl_ft=500,
+            ),
+            mission("FINAL"),
+        )
+        self.assertEqual(past_threshold.target_agl_ft, 35)
+        self.assertIsNone(past_threshold.go_around_reason)
+
+        # Still airborne beyond the runway end is a long landing: go around.
+        overflown = LandingProfileExecutor(RUNWAY).guidance(
             telemetry(
                 along_m=10 * NM_M,
                 lateral_m=0,
@@ -890,7 +905,8 @@ class LandingProfileTests(unittest.TestCase):
             ),
             mission("FINAL"),
         )
-        self.assertEqual(past_threshold.target_agl_ft, 35)
+        self.assertEqual(overflown.control_stage, "GO_AROUND")
+        self.assertIn("long landing", overflown.go_around_reason or "")
 
     def test_break_direction_survives_small_initial_heading_error(self) -> None:
         """A requested left break must not reverse near the 180-degree wrap."""

@@ -28,6 +28,10 @@ class LandingFacts:
     radar_agl_ft: float | None
     approach_reached_final: bool
     unstable_final_reason: str | None
+    # Past the threshold only: runway left ahead, and the pavement this
+    # controller needs to touch down and stop from the current ground speed.
+    remaining_runway_m: float | None = None
+    stopping_distance_m: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +57,19 @@ def _upwind_after_final(facts: LandingFacts) -> str | None:
     return None
 
 
+def _long_landing(facts: LandingFacts) -> str | None:
+    if (
+        facts.remaining_runway_m is not None
+        and facts.stopping_distance_m is not None
+        and facts.remaining_runway_m < facts.stopping_distance_m
+    ):
+        return (
+            f"long landing: {facts.remaining_runway_m:.0f} m of runway left, "
+            f"{facts.stopping_distance_m:.0f} m needed to touch down and stop"
+        )
+    return None
+
+
 def _unstable_final(facts: LandingFacts) -> str | None:
     return facts.unstable_final_reason
 
@@ -67,6 +84,11 @@ GO_AROUND_RULES: tuple[GoAroundRule, ...] = (
         "upwind_after_final", frozenset({"UPWIND"}),
         "phase returned to UPWIND after the approach reached final",
         _upwind_after_final,
+    ),
+    GoAroundRule(
+        "long_landing", frozenset({"FINAL", "SHORT_FINAL"}),
+        "still airborne past the threshold with less runway left than needed to stop",
+        _long_landing,
     ),
     GoAroundRule(
         "unstable_final", APPROACH_PHASES,

@@ -145,6 +145,37 @@ ROLLOUT_EARLY_BRAKE_MAX_KTS = 135.0
 ROLLOUT_BRAKE_DECEL_MPS2 = 2.5
 ROLLOUT_BRAKE_RESERVE_M = 200.0
 ROLLOUT_BRAKE_RESPONSE_S = 1.0
+# Runway length shapes the landing, not only the break point.
+# - Aim point: 12 % of the runway, at most the grader's 1,000 ft and at least
+#   750 ft, so a short runway touches down earlier and keeps more pavement for
+#   the rollout. At 2,540 m and longer it is exactly 1,000 ft.
+# - Long landing: still airborne past the threshold with less runway left than
+#   this controller needs to stop (the rollout braking model plus time to
+#   settle onto the wheels) is a go-around, not a gamble on the brakes.
+SHORT_RUNWAY_AIMPOINT_FRACTION = 0.12
+SHORT_RUNWAY_MIN_AIMPOINT_FT = 750.0
+LONG_LANDING_TOUCHDOWN_ALLOWANCE_S = 2.0
+
+
+def touchdown_aimpoint_ft(runway_length_m: float) -> float:
+    return clamp(
+        SHORT_RUNWAY_AIMPOINT_FRACTION * runway_length_m / FEET_TO_METERS,
+        SHORT_RUNWAY_MIN_AIMPOINT_FT,
+        TOUCHDOWN_AIMPOINT_FT,
+    )
+
+
+def stopping_distance_m(ground_speed_mps: float, *, airborne: bool = False) -> float:
+    """Pavement this controller needs to stop from ``ground_speed_mps``."""
+
+    speed = max(0.0, ground_speed_mps)
+    float_m = speed * LONG_LANDING_TOUCHDOWN_ALLOWANCE_S if airborne else 0.0
+    return (
+        float_m
+        + speed * speed / (2.0 * ROLLOUT_BRAKE_DECEL_MPS2)
+        + speed * ROLLOUT_BRAKE_RESPONSE_S
+        + ROLLOUT_BRAKE_RESERVE_M
+    )
 FLARE_FLOAT_ALLOWANCE_FT = 1_250.0
 FLARE_CONTACT_REFERENCE_AGL_FT = 7.0
 FLARE_TOUCHDOWN_SINK_MPS = -0.8
@@ -240,6 +271,7 @@ class LandingProfileExecutor:
         self.traffic_side = traffic_side
         self.side = -1.0 if traffic_side == "left" else 1.0
         self.human_reference = human_reference
+        self.touchdown_aimpoint_ft = touchdown_aimpoint_ft(runway.length_m)
         self._human_final_speed = human_reference.metric("final_rollout_reference_kcas")
         human_turn_altitude = human_reference.metric("final_turn_altitude_ft").median
         self._final_turn_target_agl_ft = clamp(human_turn_altitude, 700.0, 900.0)
@@ -355,9 +387,11 @@ class LandingProfileExecutor:
                 "final_turn_aoa_deg": FINAL_TURN_AOA_DEG,
                 "final_glidepath_deg": FINAL_GLIDEPATH_DEG,
                 "touchdown_ideal_zone_ft": [
-                    TOUCHDOWN_AIMPOINT_FT - TOUCHDOWN_AIMPOINT_HALF_LENGTH_FT,
-                    TOUCHDOWN_AIMPOINT_FT + TOUCHDOWN_AIMPOINT_HALF_LENGTH_FT,
+                    self.touchdown_aimpoint_ft - TOUCHDOWN_AIMPOINT_HALF_LENGTH_FT,
+                    self.touchdown_aimpoint_ft + TOUCHDOWN_AIMPOINT_HALF_LENGTH_FT,
                 ],
+                "runway_length_m": round(self.runway.length_m, 1),
+                "break_start_m": round(self.break_start_m, 1),
                 "touchdown_aoa_deg": TOUCHDOWN_TARGET_AOA_DEG,
                 "aerobrake_pitch_deg": AEROBRAKE_TARGET_PITCH_DEG,
             },
@@ -551,16 +585,22 @@ class LandingProfileExecutor:
             command = self._rollout_command(telemetry, guidance)
         return command.bounded()
 
+    @property
+    def break_start_m(self) -> float:
+        """Along-runway break point: earlier on a short runway, at most 1,200 m."""
+        return min(1200.0, self.runway.length_m * 0.35)
+
     def guidance(self, telemetry: Telemetry, mission: MissionState) -> LandingGuidance:
         situation = runway_situation(
             self.runway,
             telemetry,
             target_glidepath_deg=FINAL_GLIDEPATH_DEG,
-            touchdown_aimpoint_ft=TOUCHDOWN_AIMPOINT_FT,
+            touchdown_aimpoint_ft=self.touchdown_aimpoint_ft,
             touchdown_half_length_ft=TOUCHDOWN_AIMPOINT_HALF_LENGTH_FT,
         )
         geometry = situation.geometry
         phase = mission.phase
+        ground_speed_kts = telemetry.ground_speed_kts or telemetry.ias_kts
         self._observe_landing_weight(telemetry, mission, phase, geometry)
         # Always evaluated: it also records the speed reference for diagnostics.
         stability_failure = self._unstable_final_reason(telemetry, geometry, phase)
@@ -573,6 +613,13 @@ class LandingProfileExecutor:
                 radar_agl_ft=None if telemetry.agl_m is None else telemetry.agl_m / FEET_TO_METERS,
                 approach_reached_final=self._final_speed_kts is not None,
                 unstable_final_reason=stability_failure,
+                remaining_runway_m=(
+                    self.runway.length_m - geometry.along_m if geometry.along_m > 0.0 else None
+                ),
+                stopping_distance_m=(
+                    None if ground_speed_kts is None
+                    else stopping_distance_m(ground_speed_kts / MPS_TO_KNOTS, airborne=True)
+                ),
             ))
             if decision is not None:
                 self._go_around_rule, self._go_around_reason = decision
@@ -599,8 +646,7 @@ class LandingProfileExecutor:
         elif phase in {"SEARCH", "ARMING"}:
             stage = "INITIAL_CAPTURE"
         elif phase == "INITIAL":
-            break_start_m = min(1200.0, self.runway.length_m * 0.35)
-            if geometry.along_m >= break_start_m:
+            if geometry.along_m >= self.break_start_m:
                 self._break_committed = True
             if self._break_committed:
                 stage = "BREAK_ENTRY"
@@ -835,7 +881,7 @@ class LandingProfileExecutor:
                 # so the ensuing flare travel converges inside the target zone while
                 # keeping the grader's 1,000-ft target authoritative.
                 aiming_point_m = (
-                    TOUCHDOWN_AIMPOINT_FT - FLARE_FLOAT_ALLOWANCE_FT
+                    self.touchdown_aimpoint_ft - FLARE_FLOAT_ALLOWANCE_FT
                 ) * FEET_TO_METERS
                 remaining_m = max(0.0, aiming_point_m - geometry.along_m)
                 target_agl = math.tan(math.radians(1.3)) * remaining_m / FEET_TO_METERS
