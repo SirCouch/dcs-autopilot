@@ -43,12 +43,12 @@ already follow this pattern.
 
 - [x] Decide how to handle the large uncommitted working tree: baseline commit
   `b36c38e` on `portable-pilot`, 431 tests passing.
-- [ ] Portable scenario generator for tests:
+- [x] Portable scenario generator for tests (`tests/test_portable_scenarios.py`):
   - runways from every installed theatre, covering elevations −100 to 4,500 m,
     lengths, widths, slopes and wind (head, cross, tail);
   - tankers on straight and orbit legs at several altitudes and speeds.
   - Extend `tests/test_airport_portability.py`.
-- [ ] Acceptance: the current controllers run through the generator, and the
+- [x] Acceptance: the current controllers run through the generator, and the
   per-scenario metrics are recorded as the baseline.
 
 ## Phase 1: portable flying (PID, from `.lab/pid`)
