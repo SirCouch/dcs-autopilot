@@ -139,7 +139,8 @@ already follow this pattern.
   - Replace the scattered `"KC-135"` and `F-16C_50` literals with this table.
 - [ ] **MCP parity.** `prepare_refueling_profile` gains calibration, trim, fuel
   target and turn-rate parameters. Trim defaults to learning.
-- [ ] **Fix the fuel target.** `target_fuel_fraction` 0.85 of internal fuel
+- [x] **Fix the fuel target.** An absolute target counts only if it is still ahead
+  at contact; otherwise the jet fills until flow stops. `target_fuel_fraction` 0.85 of internal fuel
   disconnects at once with external tanks. Use the relative fuel gain or
   full-tank detection.
 - [ ] **Radio robustness.**

@@ -288,6 +288,26 @@ class RefuelingControlTests(unittest.TestCase):
         self.assertGreaterEqual(plant.fuel, .62)
         self.assertEqual(controller.stage, "COMPLETE")
 
+    def test_jet_arriving_above_an_absolute_target_fills_until_flow_stops(self):
+        """External tanks put DCS fuel above 1.0; the 0.85 default must not end at once."""
+        plant = RefuelingPlant()
+        plant.fuel = .9
+        controller = RefuelingController(RefuelingConfig())
+        self.assertLess(controller.config.target_fuel_fraction, plant.fuel)
+        reasons = []
+        for seq in range(5000):
+            guidance = controller.update(plant.telemetry(seq), plant.observation(seq), dt=.05)
+            if not reasons or reasons[-1] != guidance.reason:
+                reasons.append(guidance.reason)
+            plant.step(guidance.command, .05, disconnect_requested=guidance.disconnect_requested)
+            if guidance.stage == "COMPLETE":
+                break
+        self.assertTrue(controller.fuel_transfer_observed)
+        self.assertNotIn("requested fuel quantity reached", reasons)
+        self.assertIn("fuel transfer stopped (receiver full or tanker stopped)", reasons)
+        self.assertGreaterEqual(plant.fuel, .999)
+        self.assertEqual(controller.stage, "COMPLETE")
+
     def test_large_positive_fuel_signal_jump_is_a_latched_fault(self):
         plant, controller = RefuelingPlant(), RefuelingController()
         for seq in range(2000):

@@ -339,12 +339,18 @@ class RefuelingController:
                     )
             gain = (None if self.filtered_fuel_fraction is None
                     else self.filtered_fuel_fraction-self._fuel_initial)
+            # DCS reports fuel as a fraction of internal capacity, so a jet with
+            # external tanks can arrive above an absolute target (V11 needed
+            # 1.962). An absolute target already met at contact would end the
+            # transfer after the first flow window; fill until flow stops instead.
+            absolute_target_ahead = (
+                self._fuel_initial < self.config.target_fuel_fraction + FUEL_TARGET_MARGIN)
             target_reached = bool(
                 self.fuel_transfer_observed and gain is not None
                 and gain >= MINIMUM_FUEL_WINDOW_GAIN
                 and (gain >= self.config.target_fuel_gain + FUEL_TARGET_MARGIN
                      if self.config.target_fuel_gain is not None
-                     else self.filtered_fuel_fraction
+                     else absolute_target_ahead and self.filtered_fuel_fraction
                      >= self.config.target_fuel_fraction + FUEL_TARGET_MARGIN))
             if target_reached:
                 self._transition("DISCONNECT", "requested fuel quantity reached", now)
@@ -353,7 +359,13 @@ class RefuelingController:
             elif not obs.contact or obs.clearance == "return_precontact":
                 self._transition("BREAKAWAY", "contact lost; separate before another attempt", now)
             elif now - self._fuel_seen_at > self.config.no_fuel_timeout_s:
-                self._transition("DISCONNECT", "contact without continuing fuel transfer", now)
+                self._transition(
+                    "DISCONNECT",
+                    "fuel transfer stopped (receiver full or tanker stopped)"
+                    if self.fuel_transfer_observed
+                    else "contact without continuing fuel transfer",
+                    now,
+                )
         if self.stage == "DISCONNECT":
             if not obs.contact:
                 self._transition("SEPARATE", "disconnect observed; move aft and down", now)
