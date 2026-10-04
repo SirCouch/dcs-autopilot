@@ -1,8 +1,13 @@
 -- Mocked DCS runtime verification for DCSAIPilotMissionHook.lua.
 
 local hookPath = assert(arg[1], "hook path required")
+-- Optional: write every logged line as dcs.log text for the Python parity test.
+local fixturePath = arg[2]
+local loggedLines = {}
 local sent = {}
 local relayLines = {}
+local directoryLines = {}
+local missionTime = 0.0
 local callbacks = nil
 local realTime = 10.0
 local ownshipInAir = true
@@ -47,8 +52,20 @@ end
 missionScriptEnvironment.env = {
     mission = { theatre = "PersianGulf" },
     info = function(message, _showMessageBox)
-        relayLines[#relayLines + 1] = message
+        loggedLines[#loggedLines + 1] = message
+        if string.sub(message, 1, 23) == "DCS_AI_PILOT_DIRECTORY|" then
+            directoryLines[#directoryLines + 1] = message
+        else
+            relayLines[#relayLines + 1] = message
+        end
     end,
+}
+missionScriptEnvironment.timer = {
+    getTime = function() return missionTime end,
+}
+-- World-frame wind velocity (toward south-east here); tostring-stable values.
+missionScriptEnvironment.atmosphere = {
+    getWind = function(_point) return { x = -5.5, y = 0.0, z = 2.25 } end,
 }
 missionScriptEnvironment.land = {
     getHeight = function(point)
@@ -70,12 +87,33 @@ local testAirbase = {
         }
     end,
 }
+-- Fourteen distant single-runway fields: the nearest-12 state drops most of
+-- them, so only the paged directory can offer every airfield on the map.
+local allTestAirbases = { testAirbase }
+for index = 1, 14 do
+    local north = 100000.0 + index * 20000.0
+    allTestAirbases[#allTestAirbases + 1] = {
+        getName = function() return string.format("Far Field %02d", index) end,
+        getPoint = function() return { x = north, y = 500.0, z = 300000.0 } end,
+        getRunways = function()
+            return {
+                {
+                    Name = "09",
+                    course = -math.rad(90.0),
+                    length = 2500.0,
+                    width = 45.0,
+                    position = { x = north, y = 500.0, z = 300000.0 },
+                },
+            }
+        end,
+    }
+end
 missionScriptEnvironment.world = {
-    getAirbases = function() return { testAirbase } end,
+    getAirbases = function() return allTestAirbases end,
 }
 missionScriptEnvironment.coalition = {
     side = { NEUTRAL = 0, RED = 1, BLUE = 2 },
-    getAirbases = function() return { testAirbase } end,
+    getAirbases = function() return allTestAirbases end,
     getPlayers = function(side)
         if side ~= 2 then return {} end
         return {
@@ -213,12 +251,26 @@ assert(string.find(first, "|runway_end_elevation=18.2", 1, true), "end elevation
 assert(string.find(first, "|sample_cas=168", 1, true), "sample missing")
 assert(string.find(first, "|landing_weight=28750", 1, true), "landing weight missing")
 assert(string.find(first, "|touchdown_tdz=1000", 1, true), "pass state missing")
-assert(string.find(first, "|nearby_runway_count=2", 1, true), "catalog count missing")
+assert(string.find(first, "|nearby_runway_count=12", 1, true), "catalog not capped at 12")
 assert(string.find(first, "|nearby_runway_source=DCS_API", 1, true), "catalog source missing")
 assert(
     string.find(first, "Al Dhafra%252C AFB,13L,128", 1, true),
     "catalog row missing inner/outer encoding: " .. first
 )
+assert(string.find(first, ",DCS_API,-5.5,2.25", 1, true), "nearby row wind missing: " .. first)
+
+-- Directory: every runway direction on the map, 12 rows per page.
+assert(#directoryLines == 3, "expected 3 directory pages, got " .. #directoryLines)
+for page, line in ipairs(directoryLines) do
+    assert(string.find(line, "|generation=1|page=" .. page .. "|pages=3|count=30|", 1, true),
+        "directory page header wrong: " .. line)
+end
+local directoryText = table.concat(directoryLines, " ")
+assert(string.find(directoryText, "|runway_30=", 1, true), "last directory row missing")
+assert(not string.find(directoryText, "|runway_31=", 1, true), "directory row overflow")
+assert(string.find(directoryText, "Far Field 14,09,90", 1, true), "distant field missing")
+assert(string.find(directoryText, "Far Field 14,27,270", 1, true), "reciprocal missing")
+assert(string.find(directoryText, ",DCS_API,-5.5,2.25", 1, true), "directory wind missing")
 assert(scriptingCalls >= 2, "return-discarding scripting path was not exercised")
 assert(missionCalls >= 1, "mission compatibility dispatch was not exercised")
 assert(maximumCallLength < 4096, "bridge injection exceeded DCS's safe call size")
@@ -227,16 +279,21 @@ assert(F16LT == nil, "test leaked F16LT into the user-hook environment")
 callbacks.onSimulationFrame()
 assert(#relayLines == 1, "poll rate limit did not hold")
 
+assert(#directoryLines == 3, "directory re-emitted inside its period")
+
 realTime = 10.3
+missionTime = 301.0
 ownshipInAir = false
 missionScriptEnvironment.F16LT = nil
 callbacks.onSimulationFrame()
 assert(#relayLines == 2, "inactive structured relay missing")
+assert(#directoryLines == 6, "directory not re-emitted after its period")
+assert(string.find(directoryLines[4], "|generation=2|page=1|", 1, true), "generation missing")
 assert(string.find(relayLines[2], "|active=0", 1, true), "inactive state missing")
 assert(string.find(relayLines[2], "|ownship_in_air=0", 1, true), "ground contact missing")
 assert(string.find(relayLines[2], "|reason=F16LT not loaded", 1, true), "reason missing")
 assert(
-    string.find(relayLines[2], "|nearby_runway_count=2", 1, true),
+    string.find(relayLines[2], "|nearby_runway_count=12", 1, true),
     "generic no-F16LT runway catalogue missing"
 )
 
@@ -276,5 +333,13 @@ realTime = 241.0
 callbacks.onSimulationFrame()
 assert(#relayLines == relaysBefore + 1, "state relay polling stopped under the backoff")
 net.dostring_in = priorDostring
+
+if fixturePath then
+    local file = assert(io.open(fixturePath, "w"))
+    for _, line in ipairs(loggedLines) do
+        file:write("2026-10-04 00:00:00.000 INFO    SCRIPTING (Main): ", line, string.char(10))
+    end
+    file:close()
+end
 
 print("PASS DCS AI Pilot mission hook mock runtime")

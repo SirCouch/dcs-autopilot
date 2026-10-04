@@ -872,11 +872,11 @@ weather, surface friction, or terrain clearance.
 
 | Area | Current status / remaining work |
 |---|---|
-| Airport discovery | The hook emits only the nearest 12 runway directions; Python accepts at most 24. Full-map discovery needs a bounded catalogue transfer and selection that remains valid while flying toward a distant airport. |
-| Geometry fidelity | DCS supplies runway center, course, length, and width. The generic fallback assumes zero displaced threshold; missing terrain-height lookup currently falls back to zero. Both require explicit validity and map-specific evidence. |
+| Airport discovery | Mission hook v6 logs a paged directory of every runway on the map at mission start and every 5 minutes. Any airfield can be selected by name from anywhere; with no name, the nearest airbase is used. Per-tick state still carries the nearest 12 directions with fresh wind. The directory requires reinstalling the hook and restarting DCS; older hooks keep the nearest-12 behaviour. |
+| Geometry fidelity | DCS supplies runway center, course, length, and width. The generic fallback assumes zero displaced threshold, which still needs explicit validity and map-specific evidence. A missing terrain-height lookup now drops the runway instead of reporting sea level. |
 | Runway suitability | The generic hook drops strips shorter than 900 m. That is a discovery filter, not an F-16 landing-distance qualification. Surface, available length, weight, slope, wind, and braking margins need evaluation. |
 | Arrival and missed approach | Guidance flies directly to a five-NM initial with a fixed overhead pattern. It has no forward terrain/obstacle clearance, terrain-aware traffic-side selection, or validated escape route. |
-| Weather and elevation | Position/track feedback exists, but automatic wind-based runway selection and broad crosswind, turbulence, density-altitude, and slope validation are missing. |
+| Weather and elevation | Hook v6 samples wind 10 m above each threshold. The landing direction is chosen into wind within 15 kt crosswind and 5 kt tailwind; outside those limits the runway is refused, even when requested by name. Every live landing so far was in calm air, so crosswind, turbulence, density-altitude, and slope validation are still missing. |
 | Live evidence | Development evidence is concentrated at Al Dhafra. Installed terrain folders are Caucasus, GermanyColdWar, Kola, MarianaIslands, PersianGulf, Sinai, and Syria; installation is not flight qualification or proof of license availability. |
 
 Qualification order is: complete authoritative airport discovery and geometry

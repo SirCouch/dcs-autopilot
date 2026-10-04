@@ -30,6 +30,7 @@ from .mission import (
     MissionState,
     Runway,
     RunwayCatalogEntry,
+    merged_catalog,
     parse_mission_state,
     runway_situation,
 )
@@ -309,7 +310,9 @@ class FlightSession:
             if "F-16" not in (telemetry.aircraft or "").upper():
                 raise FlightSessionError("the runway-recovery profile supports only the F-16")
 
-            catalog = list(mission.nearby_runways())
+            # Nearby rows carry the freshest wind; the directory reaches every
+            # other runway on the map.
+            catalog = list(merged_catalog(mission.nearby_runways(), self._directory_entries()))
             trainer_runway = mission.runway()
             if trainer_runway is not None and not any(
                 runways_match(entry.runway, trainer_runway) for entry in catalog
@@ -1044,6 +1047,12 @@ class FlightSession:
             raise FlightSessionError("an occupied aircraft with complete telemetry is required")
         return self._latest
 
+    def _directory_entries(self) -> tuple[RunwayCatalogEntry, ...]:
+        """Every runway on the map from hook v6's directory, or () before it arrives."""
+
+        directory = getattr(self._mission_log_source, "directory", None)
+        return () if directory is None else directory.entries
+
     def _require_fresh_mission_locked(self, now: float) -> MissionState:
         if not self._mission_fresh_locked(now) or self._latest_mission is None:
             raise FlightSessionError("fresh DCS runway/F16LT mission state is required")
@@ -1431,6 +1440,13 @@ class FlightSession:
                     entry.runway.threshold_z_m - east_m,
                 ),
             )[:12]
+            directory = getattr(self._mission_log_source, "directory", None)
+            navigation["airfield_directory"] = {
+                "complete": bool(directory and directory.generation is not None),
+                "theatre": directory.theatre if directory else "",
+                "airbase_count": len(directory.airbases) if directory else 0,
+                "runway_direction_count": len(directory.entries) if directory else 0,
+            }
             navigation["live_runway_catalog"] = {
                 "fresh": mission_fresh,
                 "count": len(catalog),

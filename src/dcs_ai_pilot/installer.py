@@ -24,6 +24,7 @@ MISSION_HOOK_MARKERS = (
     b"DCSAIPilotMissionHook v3",
     b"DCSAIPilotMissionHook v4",
     b"DCSAIPilotMissionHook v5",
+    b"DCSAIPilotMissionHook v6",
 )
 BEGIN_MARKER = b"-- DCS AI Pilot BEGIN (managed by install_export.py)"
 END_MARKER = b"-- DCS AI Pilot END"
@@ -150,7 +151,7 @@ def install_variant(
     hook_source = mission_hook_source.read_bytes()
     if b"DCSAIPilotExport v2" not in source:
         raise RuntimeError(f"unrecognized exporter source: {exporter_source}")
-    if b"DCSAIPilotMissionHook v5" not in hook_source:
+    if b"DCSAIPilotMissionHook v6" not in hook_source:
         raise RuntimeError(f"unrecognized mission hook source: {mission_hook_source}")
     scripts = variant / "Scripts"
     export_lua = scripts / "Export.lua"

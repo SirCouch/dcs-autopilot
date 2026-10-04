@@ -79,11 +79,11 @@ already follow this pattern.
 
 ## Phase 2: portable landing decisions
 
-- [ ] **Full-map runway catalogue.**
+- [x] **Full-map runway catalogue** (hook v6 directory; offline, pending live check).
   - Page the full list instead of the nearest 12 (Python cap 24).
   - Make it selectable by name from anywhere on the map, and keep it valid while
     flying toward a distant field.
-- [ ] **Wind-aware runway choice.**
+- [x] **Wind-aware runway choice** (offline, pending live check).
   - Read wind at the threshold (`atmosphere.getWind` in the hook).
   - Choose the runway by headwind, with crosswind and tailwind limits.
   - Report "no suitable runway" instead of guessing.
@@ -92,7 +92,7 @@ already follow this pattern.
     density altitude and slope, against the available length.
   - Reject unsuitable fields with a reason.
   - Unknown displaced threshold gives a conservative aim point.
-  - A missing `land.getHeight` becomes an error, not 0.
+  - [x] A missing `land.getHeight` becomes an error, not 0 (the runway is dropped).
 - [ ] **Traffic side.** Choose it from terrain and parallel runways. Default to
   left only when there is no information.
 - [ ] **Height references.**

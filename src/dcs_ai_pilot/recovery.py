@@ -86,6 +86,25 @@ def runways_match(left: Runway, right: Runway) -> bool:
     )
 
 
+# Landing-direction wind limits. Every live landing so far was flown in calm
+# air, so these are deliberately conservative until crosswind is qualified.
+MAX_CROSSWIND_KTS = 15.0
+MAX_TAILWIND_KTS = 5.0
+# Directions whose headwinds differ by less than this are treated as equal,
+# and the nearer threshold wins.
+HEADWIND_TIE_KTS = 1.0
+
+
+def _threshold_distance(entry: RunwayCatalogEntry, north_m: float, east_m: float) -> float:
+    return math.hypot(entry.runway.threshold_x_m - north_m, entry.runway.threshold_z_m - east_m)
+
+
+def _wind_limits_text(entry: RunwayCatalogEntry) -> str:
+    wind = entry.wind_components_kts()
+    assert wind is not None
+    return f"{entry.runway.designator}: headwind {wind[0]:.0f} kt, crosswind {abs(wind[1]):.0f} kt"
+
+
 def select_runway(
     entries: tuple[RunwayCatalogEntry, ...],
     *,
@@ -93,8 +112,16 @@ def select_runway(
     east_m: float,
     airbase: str = "",
     designator: str = "",
+    max_crosswind_kts: float = MAX_CROSSWIND_KTS,
+    max_tailwind_kts: float = MAX_TAILWIND_KTS,
 ) -> tuple[RunwayCatalogEntry, str]:
-    """Select an exact live runway, with deterministic nearest fallbacks."""
+    """Select a live runway anywhere in the catalogue, into wind when known.
+
+    With no airbase, the nearest airbase is used. With no designator, the
+    direction with the most headwind inside the crosswind and tailwind limits
+    is chosen. A runway outside those limits is refused rather than flown, even
+    when requested by name. Without wind data, the nearest threshold is chosen.
+    """
 
     candidates = list(entries)
     if not candidates:
@@ -126,10 +153,10 @@ def select_runway(
                 exact = partial
         if not exact:
             available = ", ".join(
-                sorted({entry.runway.airbase for entry in candidates})[:12]
+                sorted({entry.runway.airbase for entry in candidates}, key=str.casefold)[:12]
             )
             raise ValueError(
-                f"airbase {airbase!r} is not in the nearby DCS runway catalogue; "
+                f"airbase {airbase!r} is not in the live DCS runway catalogue; "
                 f"available: {available or 'none'}"
             )
         candidates = exact
@@ -155,13 +182,37 @@ def select_runway(
         names = ", ".join(sorted({entry.runway.airbase for entry in candidates}))
         raise ValueError(f"airbase {airbase!r} is ambiguous; use an exact name: {names}")
 
+    if not airbase.strip() and not designator.strip():
+        nearest = min(candidates, key=lambda entry: _threshold_distance(entry, north_m, east_m))
+        candidates = [
+            entry for entry in candidates
+            if entry.runway.airbase.casefold() == nearest.runway.airbase.casefold()
+        ]
+
+    wind_known = all(entry.wind_components_kts() is not None for entry in candidates)
+    if wind_known:
+        acceptable = []
+        for entry in candidates:
+            headwind, crosswind = entry.wind_components_kts() or (0.0, 0.0)
+            if headwind >= -max_tailwind_kts and abs(crosswind) <= max_crosswind_kts:
+                acceptable.append(entry)
+        if not acceptable:
+            detail = "; ".join(_wind_limits_text(entry) for entry in candidates)
+            raise ValueError(
+                f"no runway at {candidates[0].runway.airbase} is within the "
+                f"{max_crosswind_kts:.0f}-kt crosswind and {max_tailwind_kts:.0f}-kt "
+                f"tailwind limits ({detail})"
+            )
+        best = max((entry.wind_components_kts() or (0.0, 0.0))[0] for entry in acceptable)
+        candidates = [
+            entry for entry in acceptable
+            if (entry.wind_components_kts() or (0.0, 0.0))[0] >= best - HEADWIND_TIE_KTS
+        ]
+
     selected = min(
         candidates,
         key=lambda entry: (
-            math.hypot(
-                entry.runway.threshold_x_m - north_m,
-                entry.runway.threshold_z_m - east_m,
-            ),
+            _threshold_distance(entry, north_m, east_m),
             entry.runway.airbase.casefold(),
             normalized_runway_designator(entry.runway.designator),
         ),
@@ -169,11 +220,22 @@ def select_runway(
     if airbase.strip() and designator.strip():
         basis = "requested live DCS airbase and runway"
     elif airbase.strip():
-        basis = "requested live DCS airbase; nearest directional threshold"
+        basis = "requested live DCS airbase"
     elif designator.strip():
         basis = "requested runway designator; nearest matching threshold"
     else:
-        basis = "nearest live DCS directional runway threshold"
+        basis = "nearest live DCS airbase"
+    if wind_known:
+        headwind, crosswind = selected.wind_components_kts() or (0.0, 0.0)
+        side = "right" if crosswind >= 0 else "left"
+        basis += (
+            f"; within wind limits, headwind {headwind:.0f} kt, "
+            f"crosswind {abs(crosswind):.0f} kt from the {side}"
+        )
+        if not designator.strip():
+            basis += "; most-into-wind direction"
+    elif not designator.strip():
+        basis += "; wind unavailable, nearest directional threshold"
     return selected, basis
 
 

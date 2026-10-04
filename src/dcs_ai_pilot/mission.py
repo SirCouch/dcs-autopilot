@@ -148,11 +148,33 @@ class RunwayCatalogEntry:
 
     runway: Runway
     source: str
+    # World-frame wind velocity 10 m above the threshold (the direction the air
+    # moves toward), from hook v6. None when the hook or DCS build cannot say.
+    wind_north_mps: float | None = None
+    wind_east_mps: float | None = None
+
+    @property
+    def key(self) -> tuple[str, str, int]:
+        return (
+            self.runway.airbase.casefold(),
+            self.runway.designator.casefold(),
+            round(self.runway.heading_deg * 10.0),
+        )
+
+    def wind_components_kts(self) -> tuple[float, float] | None:
+        """Headwind and crosswind-from-the-right for landing this direction."""
+
+        if self.wind_north_mps is None or self.wind_east_mps is None:
+            return None
+        heading = self.runway.heading_rad
+        along = self.wind_north_mps * math.cos(heading) + self.wind_east_mps * math.sin(heading)
+        across = -self.wind_north_mps * math.sin(heading) + self.wind_east_mps * math.cos(heading)
+        return -along * MPS_TO_KNOTS, -across * MPS_TO_KNOTS
 
     def navigation_summary(self, north_m: float, east_m: float) -> dict[str, object]:
         delta_north = self.runway.threshold_x_m - north_m
         delta_east = self.runway.threshold_z_m - east_m
-        return {
+        summary: dict[str, object] = {
             "runway": self.runway.summary(),
             "source": self.source,
             "distance_to_threshold_nm": round(math.hypot(delta_north, delta_east) / NM_M, 2),
@@ -161,6 +183,165 @@ class RunwayCatalogEntry:
                 1,
             ),
         }
+        wind = self.wind_components_kts()
+        if wind is not None:
+            summary["wind"] = {
+                "headwind_kts": round(wind[0], 1),
+                "crosswind_from_right_kts": round(wind[1], 1),
+            }
+        return summary
+
+
+def _optional_number(value: str) -> float | None:
+    if not value:
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def parse_runway_row(encoded: str, *, default_source: str = "DCS_API") -> RunwayCatalogEntry | None:
+    """Parse one hook runway row: 12 geometry columns, plus wind from hook v6."""
+
+    values = [unquote(value) for value in encoded.split(",")]
+    if len(values) not in (12, 14):
+        return None
+    (
+        airbase,
+        designator,
+        heading_text,
+        width_text,
+        usable_text,
+        raw_text,
+        offset_text,
+        north_text,
+        elevation_text,
+        east_text,
+        end_elevation_text,
+        source,
+    ) = values[:12]
+    required = tuple(
+        _optional_number(value)
+        for value in (heading_text, width_text, usable_text, north_text, elevation_text, east_text)
+    )
+    if any(value is None for value in required):
+        return None
+    heading, width, usable, north, elevation, east = required
+    assert heading is not None
+    wind_north = wind_east = None
+    if len(values) == 14:
+        wind_north, wind_east = _optional_number(values[12]), _optional_number(values[13])
+        if wind_north is None or wind_east is None:
+            wind_north = wind_east = None
+    try:
+        runway = Runway(
+            airbase=airbase or "Unknown",
+            designator=designator or "RWY",
+            heading_deg=heading % 360.0,
+            width_m=float(width),
+            length_m=float(usable),
+            threshold_x_m=float(north),
+            threshold_y_m=float(elevation),
+            threshold_z_m=float(east),
+            end_y_m=_optional_number(end_elevation_text),
+            raw_length_m=_optional_number(raw_text),
+            threshold_offset_m=_optional_number(offset_text) or 0.0,
+        )
+    except ValueError:
+        return None
+    return RunwayCatalogEntry(
+        runway=runway,
+        source=source or default_source,
+        wind_north_mps=wind_north,
+        wind_east_mps=wind_east,
+    )
+
+
+def merged_catalog(
+    *catalogs: tuple[RunwayCatalogEntry, ...] | list[RunwayCatalogEntry],
+) -> tuple[RunwayCatalogEntry, ...]:
+    """Combine catalogues; the first occurrence of each runway direction wins."""
+
+    seen: set[tuple[str, str, int]] = set()
+    merged: list[RunwayCatalogEntry] = []
+    for catalog in catalogs:
+        for entry in catalog:
+            if entry.key not in seen:
+                seen.add(entry.key)
+                merged.append(entry)
+    return tuple(merged)
+
+
+DIRECTORY_MAX_ROWS = 4000
+DIRECTORY_MAX_PAGES = 400
+
+
+class RunwayDirectory:
+    """Every runway on the map, reassembled from the hook's paged log lines.
+
+    Hook v6 logs the directory at mission start and every few minutes. Only a
+    generation whose pages have all arrived replaces the published entries.
+    """
+
+    def __init__(self) -> None:
+        self.entries: tuple[RunwayCatalogEntry, ...] = ()
+        self.generation: int | None = None
+        self.theatre = ""
+        self.source = ""
+        self._pending_generation: int | None = None
+        self._pending_pages: dict[int, tuple[RunwayCatalogEntry, ...]] = {}
+        self._pending_total = 0
+
+    def reset(self) -> None:
+        self.__init__()
+
+    @property
+    def airbases(self) -> tuple[str, ...]:
+        return tuple(sorted({entry.runway.airbase for entry in self.entries}, key=str.casefold))
+
+    def accept(self, payload: str) -> bool:
+        """Add one page; return True when it completes a generation."""
+
+        fields: dict[str, str] = {}
+        for item in payload.split("|"):
+            key, separator, value = item.partition("=")
+            if separator and key and len(key) <= 64:
+                fields[key] = unquote(value)
+        try:
+            generation = int(fields["generation"])
+            page = int(fields["page"])
+            pages = int(fields["pages"])
+            count = int(fields["count"])
+        except (KeyError, ValueError):
+            return False
+        if not (1 <= page <= pages <= DIRECTORY_MAX_PAGES and 0 <= count <= DIRECTORY_MAX_ROWS):
+            return False
+        if generation != self._pending_generation or pages != self._pending_total:
+            self._pending_generation = generation
+            self._pending_pages = {}
+            self._pending_total = pages
+        source = fields.get("source") or "DCS_API"
+        rows = []
+        for key, value in fields.items():
+            if key.startswith("runway_"):
+                entry = parse_runway_row(value, default_source=source)
+                if entry is not None:
+                    rows.append(entry)
+        self._pending_pages[page] = tuple(rows)
+        if len(self._pending_pages) < self._pending_total:
+            return False
+        self.entries = merged_catalog(
+            *(self._pending_pages[index] for index in sorted(self._pending_pages))
+        )
+        self.generation = generation
+        self.theatre = fields.get("theatre", "")
+        self.source = source
+        self._pending_generation = None
+        self._pending_pages = {}
+        self._pending_total = 0
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,75 +562,13 @@ class MissionState:
         if not 0 <= count <= 24:
             return ()
 
-        def optional_number(value: str) -> float | None:
-            if not value:
-                return None
-            try:
-                number = float(value)
-            except ValueError:
-                return None
-            return number if math.isfinite(number) else None
-
-        entries: list[RunwayCatalogEntry] = []
-        seen: set[tuple[str, str, int]] = set()
+        rows = []
         for index in range(1, count + 1):
             encoded = self.text(f"nearby_runway_{index}")
-            if not encoded:
-                continue
-            values = [unquote(value) for value in encoded.split(",")]
-            if len(values) != 12:
-                continue
-            (
-                airbase,
-                designator,
-                heading_text,
-                width_text,
-                usable_text,
-                raw_text,
-                offset_text,
-                north_text,
-                elevation_text,
-                east_text,
-                end_elevation_text,
-                source,
-            ) = values
-            required = tuple(
-                optional_number(value)
-                for value in (
-                    heading_text,
-                    width_text,
-                    usable_text,
-                    north_text,
-                    elevation_text,
-                    east_text,
-                )
-            )
-            if any(value is None for value in required):
-                continue
-            heading, width, usable, north, elevation, east = required
-            assert heading is not None
-            key = (airbase.casefold(), designator.casefold(), round(heading * 10.0))
-            if key in seen:
-                continue
-            try:
-                runway = Runway(
-                    airbase=airbase or "Unknown",
-                    designator=designator or "RWY",
-                    heading_deg=heading % 360.0,
-                    width_m=float(width),
-                    length_m=float(usable),
-                    threshold_x_m=float(north),
-                    threshold_y_m=float(elevation),
-                    threshold_z_m=float(east),
-                    end_y_m=optional_number(end_elevation_text),
-                    raw_length_m=optional_number(raw_text),
-                    threshold_offset_m=optional_number(offset_text) or 0.0,
-                )
-            except ValueError:
-                continue
-            seen.add(key)
-            entries.append(RunwayCatalogEntry(runway=runway, source=source or "DCS_API"))
-        return tuple(entries)
+            entry = parse_runway_row(encoded) if encoded else None
+            if entry is not None:
+                rows.append(entry)
+        return merged_catalog(rows)
 
     def summary(self) -> dict[str, object]:
         runway = self.runway()

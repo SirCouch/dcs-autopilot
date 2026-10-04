@@ -1,5 +1,7 @@
--- DCSAIPilotMissionHook v5
+-- DCSAIPilotMissionHook v6
 -- Relays F16LT state plus DCS-authoritative nearby runways without modifying a .miz.
+-- v6 adds threshold wind to each runway row and a paged directory of every
+-- runway on the map, so any airfield can be selected from anywhere.
 
 local PilotHook = {
     host = "127.0.0.1",
@@ -49,6 +51,17 @@ DCSAIPilotRunwayCatalog = DCSAIPilotRunwayCatalog or {
 
 local Catalog = DCSAIPilotRunwayCatalog
 
+-- Every runway on the map, logged in pages at mission start and then rarely.
+-- Per-tick state carries only the nearest rows; runway geometry never moves.
+DCSAIPilotRunwayDirectory = DCSAIPilotRunwayDirectory or {
+    emitted_t = -1e9,
+    generation = 0,
+}
+
+local Directory = DCSAIPilotRunwayDirectory
+local DIRECTORY_PERIOD_S = 300
+local DIRECTORY_PAGE_ROWS = 12
+
 local function norm360(degrees)
     local value = degrees % 360
     return value < 0 and value + 360 or value
@@ -64,6 +77,7 @@ local function distance2D(left, right)
     return math.sqrt(dx * dx + dz * dz)
 end
 
+-- nil when DCS cannot answer: an unknown elevation must not become sea level.
 local function terrainHeight(north, east)
     if land and type(land.getHeight) == "function" then
         local ok, height = pcall(land.getHeight, { x = north, y = east })
@@ -71,7 +85,31 @@ local function terrainHeight(north, east)
             return height
         end
     end
-    return 0
+    return nil
+end
+
+-- Wind 10 m above the threshold as a world-frame velocity (the direction the
+-- air moves toward), or nil when this build has no atmosphere API.
+local function windAt(runway)
+    local threshold = runway and runway.threshold
+    if not threshold or not threshold.x or not threshold.z
+        or not atmosphere or type(atmosphere.getWind) ~= "function"
+    then
+        return nil
+    end
+    local elevation = tonumber(runway.thresholdElev_m) or terrainHeight(threshold.x, threshold.z)
+    if not elevation then
+        return nil
+    end
+    local ok, wind = pcall(atmosphere.getWind, {
+        x = threshold.x, y = elevation + 10, z = threshold.z,
+    })
+    if ok and type(wind) == "table" and type(wind.x) == "number"
+        and type(wind.z) == "number"
+    then
+        return wind
+    end
+    return nil
 end
 
 local function reciprocalName(name)
@@ -274,27 +312,112 @@ local function refreshCatalog(point)
     while #rows > 12 do
         table.remove(rows)
     end
+    -- Sampled here, not per relay: trainer runway tables are shared, so wind
+    -- is kept beside the rows rather than written into them.
+    local winds = {}
+    for index, runway in ipairs(rows) do
+        winds[index] = windAt(runway) or false
+    end
     Catalog.rows = rows
+    Catalog.winds = winds
     Catalog.generated_t = now
     Catalog.point = { x = point.x, y = point.y, z = point.z }
     Catalog.source = source
     return Catalog
 end
 
+local function encode(value)
+    if value == nil then
+        return ""
+    end
+    local text = tostring(value)
+    text = string.gsub(text, "%%", "%%25")
+    text = string.gsub(text, "|", "%%7C")
+    text = string.gsub(text, "\r", "%%0D")
+    text = string.gsub(text, "\n", "%%0A")
+    return text
+end
+
+local function rowComponent(value)
+    local text = tostring(value or "")
+    text = string.gsub(text, "%%", "%%25")
+    text = string.gsub(text, ",", "%%2C")
+    return text
+end
+
+-- Twelve geometry columns (unchanged since v5), then wind north/east in m/s.
+local function runwayRow(runway, wind, source)
+    return table.concat({
+        rowComponent(runway.airbase),
+        rowComponent(runway.name),
+        rowComponent(runway.heading_deg),
+        rowComponent(runway.width_m),
+        rowComponent(runway.usableLength_m or runway.length_m),
+        rowComponent(runway.length_m),
+        rowComponent(runway.thresholdOffset_m or 0),
+        rowComponent(runway.threshold and runway.threshold.x),
+        rowComponent(runway.thresholdElev_m),
+        rowComponent(runway.threshold and runway.threshold.z),
+        rowComponent(runway.endElev_m),
+        rowComponent(runway.source or source),
+        rowComponent(wind and wind.x),
+        rowComponent(wind and wind.z),
+    }, ",")
+end
+
+local function emitDirectory()
+    if type(env) ~= "table" or type(env.info) ~= "function" then
+        return
+    end
+    local now = timer and type(timer.getTime) == "function" and timer.getTime() or 0
+    if now - Directory.emitted_t < DIRECTORY_PERIOD_S then
+        return
+    end
+    Directory.emitted_t = now
+    Directory.generation = Directory.generation + 1
+    -- Geometry is built once per mission (two terrain lookups per direction);
+    -- later emissions only resample wind, keeping the frame cost small.
+    if not Directory.rows then
+        local bases, source = allAirbases()
+        local built = {}
+        for _, airbase in pairs(bases) do
+            for _, runway in pairs(runwaysForAirbase(airbase, source)) do
+                if runway.threshold and runway.threshold.x and runway.threshold.z then
+                    built[#built + 1] = runway
+                end
+            end
+        end
+        table.sort(built, function(left, right)
+            return tostring(left.airbase) .. "|" .. tostring(left.name)
+                < tostring(right.airbase) .. "|" .. tostring(right.name)
+        end)
+        Directory.rows = built
+        Directory.source = source
+    end
+    local rows, source = Directory.rows, Directory.source
+    local pages = math.max(1, math.ceil(#rows / DIRECTORY_PAGE_ROWS))
+    local theatre = env.mission and env.mission.theatre or ""
+    for page = 1, pages do
+        local fields = {
+            "generation=" .. Directory.generation,
+            "page=" .. page,
+            "pages=" .. pages,
+            "count=" .. #rows,
+            "source=" .. encode(source),
+            "theatre=" .. encode(theatre),
+            "emitted_t=" .. encode(now),
+        }
+        local first = (page - 1) * DIRECTORY_PAGE_ROWS + 1
+        for index = first, math.min(#rows, page * DIRECTORY_PAGE_ROWS) do
+            fields[#fields + 1] = "runway_" .. index .. "="
+                .. encode(runwayRow(rows[index], windAt(rows[index]), source))
+        end
+        pcall(env.info, "DCS_AI_PILOT_DIRECTORY|" .. table.concat(fields, "|"), false)
+    end
+end
+
 DCSAIPilotExternalState = function(wantedPlayerName)
     local fields = { "F16LTM1" }
-
-    local function encode(value)
-        if value == nil then
-            return ""
-        end
-        local text = tostring(value)
-        text = string.gsub(text, "%%", "%%25")
-        text = string.gsub(text, "|", "%%7C")
-        text = string.gsub(text, "\r", "%%0D")
-        text = string.gsub(text, "\n", "%%0A")
-        return text
-    end
 
     local function add(name, value)
         fields[#fields + 1] = tostring(name) .. "=" .. encode(value)
@@ -304,33 +427,14 @@ DCSAIPilotExternalState = function(wantedPlayerName)
         add(name, value and 1 or 0)
     end
 
-    local function rowComponent(value)
-        local text = tostring(value or "")
-        text = string.gsub(text, "%%", "%%25")
-        text = string.gsub(text, ",", "%%2C")
-        return text
-    end
-
     local function addRunwayCatalog(catalog)
         add("nearby_runway_count", #catalog.rows)
         add("nearby_runway_source", catalog.source)
         add("nearby_runway_generated_t", catalog.generated_t)
         for index, runway in ipairs(catalog.rows) do
-            local row = {
-                rowComponent(runway.airbase),
-                rowComponent(runway.name),
-                rowComponent(runway.heading_deg),
-                rowComponent(runway.width_m),
-                rowComponent(runway.usableLength_m or runway.length_m),
-                rowComponent(runway.length_m),
-                rowComponent(runway.thresholdOffset_m or 0),
-                rowComponent(runway.threshold and runway.threshold.x),
-                rowComponent(runway.thresholdElev_m),
-                rowComponent(runway.threshold and runway.threshold.z),
-                rowComponent(runway.endElev_m),
-                rowComponent(runway.source or catalog.source),
-            }
-            add("nearby_runway_" .. tostring(index), table.concat(row, ","))
+            local wind = catalog.winds and catalog.winds[index] or nil
+            add("nearby_runway_" .. tostring(index),
+                runwayRow(runway, wind or nil, catalog.source))
         end
     end
 
@@ -457,6 +561,7 @@ DCSAIPilotExternalRelay = function(wantedPlayerName)
         packet = string.sub(packet, 9)
     end
     local ok = pcall(env.info, "DCS_AI_PILOT_STATE|" .. packet, false)
+    pcall(emitDirectory)
     return ok
 end
 return "DCS_AI_PILOT_BRIDGE_READY"

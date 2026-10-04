@@ -245,10 +245,13 @@ def prepare_overhead_recovery(
 ) -> dict[str, Any]:
     """Prepare, but do not arm, recovery to a live DCS runway and overhead break.
 
-    The Saved Games hook supplies exact nearby ``Airbase:getRunways`` geometry,
-    so this does not require a grading-overlay ``.miz``. Empty airbase/runway
-    values select the nearest directional threshold. Live DCS runway geometry
-    works across terrains; bundled map data is optional location context.
+    The Saved Games hook supplies exact ``Airbase:getRunways`` geometry for
+    every airfield on the map, so this does not require a grading-overlay
+    ``.miz``. An empty airbase selects the nearest one. An empty runway selects
+    the direction with the most headwind within 15 kt crosswind and 5 kt
+    tailwind; a runway outside those limits is refused. Without wind data the
+    nearest threshold is used. Live DCS runway geometry works across terrains;
+    bundled map data is optional location context.
     """
 
     return _require_session().prepare_overhead_recovery(
@@ -275,7 +278,9 @@ def land_at_airport(
 ) -> dict[str, Any]:
     """Select a live runway, prepare its overhead recovery, and arm in one action.
 
-    Empty airport/runway values choose the nearest available runway. Requires
+    Any airfield on the map can be named. An empty airport selects the nearest
+    one, and an empty runway the most-into-wind direction within the wind
+    limits (see prepare_overhead_recovery). Requires
     fresh airborne F-16 telemetry, live runway geometry, and measured 1x timing.
     Call only after the user personally supplies 'ARM DCS AI PILOT'. A failed
     start remains disarmed; a fault or go-around never starts a second attempt.

@@ -5,9 +5,10 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from .mission import MissionPacketError, MissionState, parse_mission_state
+from .mission import MissionPacketError, MissionState, RunwayDirectory, parse_mission_state
 
 RELAY_MARKER = "DCS_AI_PILOT_STATE|"
+DIRECTORY_MARKER = "DCS_AI_PILOT_DIRECTORY|"
 MISSION_LOAD_MARKER = "Dispatcher (Main): loadMission "
 LOG_SEQUENCE_START = 1_000_000_000
 
@@ -21,6 +22,9 @@ class MissionLogSource:
     the same compact fields as the UDP mission protocol without opening or
     modifying a ``.miz`` file. Ownship telemetry and all control commands remain
     on the localhost UDP bridge.
+
+    Hook v6 also logs a paged directory of every runway on the map; completed
+    generations are kept in ``directory`` until the mission reloads.
     """
 
     def __init__(self, paths: list[Path] | tuple[Path, ...] | None = None) -> None:
@@ -33,6 +37,7 @@ class MissionLogSource:
         self._carry = ""
         self._sequence = LOG_SEQUENCE_START
         self.last_error: str | None = None
+        self.directory = RunwayDirectory()
 
     def _select_path(self) -> Path | None:
         existing: list[tuple[int, Path]] = []
@@ -60,17 +65,20 @@ class MissionLogSource:
             self.path = None
             self.offset = 0
             self._carry = ""
+            self.directory.reset()
             return None
         if selected != self.path:
             self.path = selected
             self.offset = 0
             self._carry = ""
+            self.directory.reset()
 
         try:
             size = selected.stat().st_size
             if size < self.offset:
                 self.offset = 0
                 self._carry = ""
+                self.directory.reset()
             with selected.open("r", encoding="utf-8", errors="replace") as stream:
                 stream.seek(self.offset)
                 chunk = stream.read()
@@ -91,6 +99,11 @@ class MissionLogSource:
         for line in lines:
             if MISSION_LOAD_MARKER in line:
                 latest = self._inactive("mission reloading", observed_at)
+                self.directory.reset()
+                continue
+            directory_at = line.find(DIRECTORY_MARKER)
+            if directory_at >= 0:
+                self.directory.accept(line[directory_at + len(DIRECTORY_MARKER) :].strip())
                 continue
             marker_at = line.find(RELAY_MARKER)
             if marker_at < 0:
