@@ -33,7 +33,19 @@ class ControllerConfig:
     roll_rate_damping: float = 0.35
     vertical_speed_gain: float = 0.055
     pitch_gain: float = 1.2
-    pitch_rate_damping: float = 0.0
+    # Without damping the vertical loop has about zero phase margin on the
+    # live-identified jets: heavy-jet climbs overshoot and porpoise once command
+    # latency is present. 3.0 is the value recovery already flies live after
+    # its startup pitch oscillation.
+    pitch_rate_damping: float = 3.0
+    # Learns the pitch trim a turn, weight or loadout needs. It integrates only
+    # within 10 m of the target altitude: a wider zone winds against the
+    # level-off and slows capture. 0.005 is a quarter of the gain that
+    # limit-cycled the heavy jet. Without damping, any gain hunts across the
+    # stick dead zone. Values are from .lab/pid/zone_check.py.
+    vertical_speed_integral_gain: float = 0.005
+    vertical_speed_integral_limit: float = 0.15
+    vertical_integral_zone_m: float = 10.0
     # The trim is only the speed integrator's starting point. The integral
     # learns the throttle this jet needs today (weight, loadout, density
     # altitude). With proportional-only control, the identified V6/V11 jets
@@ -68,12 +80,22 @@ class FlightController:
             integral_min=-trim,
             integral_max=1.0 - trim,
         ))
+        # Integral term only: the proportional, path and damping terms enter
+        # as feedforward, so a zero integral gain reproduces the plain law.
+        limit = self.config.vertical_speed_integral_limit
+        self._vertical_pid = PID(PIDGains(
+            kp=0.0,
+            ki=self.config.vertical_speed_integral_gain,
+            integral_min=-limit,
+            integral_max=limit,
+        ))
 
     def reset(self) -> None:
         self._previous = AxisCommand(throttle=self.config.throttle_trim)
         self._previous_pitch_rad = None
         self._pitch_rate_rps = 0.0
         self._speed_pid.reset()
+        self._vertical_pid.reset()
 
     def update(
         self,
@@ -146,8 +168,10 @@ class FlightController:
         bank_feedforward = self.config.bank_pitch_feedforward * (
             1.0 / max(math.cos(abs(telemetry.bank_rad)), 0.35) - 1.0
         )
-        pitch = clamp(
-            vertical_speed_error * self.config.vertical_speed_gain
+        pitch = self._vertical_pid.update(
+            vertical_speed_error,
+            dt=dt,
+            feedforward=vertical_speed_error * self.config.vertical_speed_gain
             # Pitch attitude is not flight-path angle.  On the gear-down F-16
             # the live pass held roughly 6.4 degrees nose-up at only +42 fpm;
             # treating that attitude as a climb cancelled the correction for
@@ -156,8 +180,7 @@ class FlightController:
             + (desired_path_angle - actual_path_angle) * self.config.pitch_gain
             - self._pitch_rate_rps * self.config.pitch_rate_damping
             + bank_feedforward,
-            -1.0,
-            1.0,
+            integrate=abs(altitude_error_m) < self.config.vertical_integral_zone_m,
         )
 
         target_speed_mps = directive.airspeed_kts / MPS_TO_KNOTS

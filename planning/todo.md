@@ -65,11 +65,13 @@ already follow this pattern.
 - [ ] Learned throttle trim in landing and recovery.
   - Replaces `LANDING_THROTTLE_TRIM` 0.35 and recovery's 0.60.
   - Seed it from the last cruise integrator value when available.
-- [ ] Cruise `pitch_rate_damping`.
+- [x] Cruise `pitch_rate_damping` 3.0 (offline; the live shadow and supervised
+  climb are still to do).
   - The current loop has about 0° phase margin on the identified plants;
     recovery's live-proven value is 3.0.
   - Shadow mode first, then a supervised climb and level-off.
-- [ ] Zoned vertical-speed integrator (60 m), after damping is in.
+- [x] Zoned vertical-speed integrator, after damping is in. The final choice
+  is a 10 m zone with ki 0.005; a 60 m zone slowed the level-off.
 - [ ] Refactor the landing and refueling hand-rolled integrators onto `PID`.
   Acceptance: bit-identical replay.
 - [ ] Later: schedule gains on TAS/IAS (density altitude) where the scenario

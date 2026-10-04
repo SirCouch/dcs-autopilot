@@ -310,9 +310,12 @@ class LandingProfileExecutor:
                 # perch instead of trying to tighten a 45-degree turn while fast.
                 throttle_trim=LANDING_THROTTLE_TRIM,
                 throttle_speed_gain=LANDING_THROTTLE_SPEED_GAIN,
-                # Proportional-only, as live-flown, until learned trim is
-                # evaluated for the pattern (planning/todo.md, phase 2).
+                # Proportional-only and undamped, as live-flown, until learned
+                # trim and damping are evaluated for the pattern
+                # (planning/todo.md, phase 2).
                 throttle_speed_integral_gain=0.0,
+                pitch_rate_damping=0.0,
+                vertical_speed_integral_gain=0.0,
                 pitch_slew_per_s=1.1,
                 roll_slew_per_s=0.8,
                 throttle_slew_per_s=0.65,

@@ -1188,6 +1188,28 @@ changed heading by 7.0 degrees into its 3-degree completion tolerance, with
 4.7 degrees maximum bank. Altitude stayed within 40 ft, airspeed stayed within
 1 kt, telemetry remained fresh, and both legs disarmed without a control fault.
 
+On 2026-10-04 the cruise controller gained learned trim and damping. The
+changes have been tested offline only; that S-turn was flown on the earlier
+law.
+
+- **Speed loop:** now PI (`throttle_speed_gain` 0.03,
+  `throttle_speed_integral_gain` 0.002). The fixed 0.62 throttle trim is only
+  the integrator's starting point.
+- **Vertical loop:** gains `pitch_rate_damping` 3.0 (recovery's live value)
+  and a vertical-speed integrator active only within 10 m of the target
+  altitude.
+
+On the live-identified V6 and V11 receiver fits the changes:
+
+- remove a 37 kt steady airspeed error;
+- stop a 412 ft heavy-jet level-off overshoot with 0.1 s latency;
+- cut sustained-turn sag from 49 ft to under 10 ft.
+
+Landing and recovery keep their previous throttle and vertical laws. Qualify
+the cruise change in shadow mode, then with a supervised climb and level-off,
+before relying on it. Evidence is in `tests/test_control.py`; the sweeps are
+in the untracked `.lab/pid/`.
+
 On 2026-08-08 the no-`.miz` F16LT relay was verified live against the unchanged
 93rd mission, including exact Al Dhafra RWY 13 geometry. The first automated
 landing attempt was unsuccessful. A requested left break became a right break
