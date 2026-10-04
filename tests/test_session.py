@@ -550,6 +550,54 @@ class FlightSessionTests(unittest.TestCase):
             session._envelope_failure_locked(sample(-15.0), 10.0) or "",
         )
 
+    def test_sink_guards_scale_with_field_density_altitude(self) -> None:
+        """A normal final turn over a 3,000 m field sinks faster in true terms."""
+
+        runway = Runway(
+            airbase="High Field",
+            designator="36",
+            heading_deg=0.0,
+            width_m=45.0,
+            length_m=3_500.0,
+            threshold_x_m=0.0,
+            threshold_y_m=3_000.0,
+            threshold_z_m=0.0,
+        )
+        session = FlightSession()
+        session._landing_profile = LandingProfileExecutor(runway, traffic_side="left")
+        session._latest_mission = MissionState(
+            sequence=1,
+            received_at=10.0,
+            active=True,
+            fields={"phase": "FINAL_TURN", "version": "0.3.0"},
+        )
+        session._latest_mission_received_at = 10.0
+
+        def sample(vertical_speed_mps: float) -> Telemetry:
+            speed_mps = 205.0 / MPS_TO_KNOTS
+            return Telemetry(
+                sequence=1,
+                model_time=1.0,
+                aircraft="F-16C_50",
+                position_m=Vec3(-2_000.0, 3_000.0 + 900.0 * 0.3048, -1_000.0),
+                velocity_mps=Vec3(speed_mps, vertical_speed_mps, 0.0),
+                angular_velocity_rps=Vec3(0.0, 0.0, 0.0),
+                heading_rad=math.radians(90.0),
+                pitch_rad=math.radians(2.0),
+                bank_rad=math.radians(-45.0),
+                ias_mps=speed_mps,
+                tas_mps=speed_mps * 1.16,
+                vertical_speed_mps=vertical_speed_mps,
+                aoa_rad=math.radians(11.0),
+                agl_m=900.0 * 0.3048,
+            )
+
+        # Sea-level limit 16 m/s; at 3,000 m the ISA scale is about 1.16.
+        self.assertIsNone(session._envelope_failure_locked(sample(-17.5), 10.0))
+        failure = session._envelope_failure_locked(sample(-19.5), 10.0) or ""
+        self.assertIn("during FINAL_TURN", failure)
+        self.assertIn("3,660 fpm", failure)
+
     def test_go_around_upwind_may_climb_through_pattern_altitude_floor(self) -> None:
         """A safe missed approach must not disarm at 505 ft in trainer UPWIND."""
 

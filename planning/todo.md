@@ -109,7 +109,8 @@ already follow this pattern.
   - Rename the profile from `93rd-F16-LT-PG` to a generic overhead profile.
   - The F16LT trainer becomes an optional enrichment only. Losing trainer state
     mid-pattern must not fault recovery when the generic tracker can continue.
-- [ ] **Remove site-tuned limits.**
+- [x] **Remove site-tuned limits.** The sink guards now scale with field density
+  altitude, and a known weight raises the human 205-KCAS ceiling to on-speed.
   - `session.py` uses 16 m/s "Al Dhafra sink".
   - The 205 KCAS human final-speed ceiling should become a weight-based
     approach-speed schedule.

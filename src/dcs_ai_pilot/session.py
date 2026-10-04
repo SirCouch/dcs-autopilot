@@ -25,6 +25,7 @@ from .f16lt import (
 )
 from .landing import LandingGuidance, LandingProfileExecutor
 from .mission import (
+    FEET_TO_METERS,
     NM_M,
     MissionPacketError,
     MissionState,
@@ -45,7 +46,7 @@ from .refueling_control import RefuelingConfig
 from .refueling_feed import RefuelingFeed
 from .refueling_profile import RefuelingProfile
 from .refueling_setup import RefuelingSetupClient
-from .runway_suitability import choose_traffic_side
+from .runway_suitability import choose_traffic_side, isa_density_ratio
 from .safety import SafetyGate
 from .theater import detect_theater_map
 
@@ -1257,7 +1258,11 @@ class FlightSession:
         if telemetry.ias_kts is None or telemetry.ias_kts < minimum_ias:
             return f"indicated airspeed fell below the {minimum_ias:.0f}-kt {phase} limit"
         airborne_phase = phase not in {"TOUCHDOWN", "ROLLOUT"}
-        maximum_descent_mps = (
+        # Both limits come from near-sea-level flying. Over a high field the
+        # same indicated airspeed and flight path give a faster true sink, so
+        # scale them by the field's true-to-indicated airspeed ratio.
+        density_scale = 1.0 / math.sqrt(isa_density_ratio(max(0.0, profile_runway.threshold_y_m)))
+        maximum_descent_mps = density_scale * (
             FINAL_TURN_MAX_DESCENT_MPS if phase == "FINAL_TURN" else DEFAULT_MAX_DESCENT_MPS
         )
         if (
@@ -1266,9 +1271,10 @@ class FlightSession:
             and telemetry.vertical_speed_mps is not None
             and telemetry.vertical_speed_mps < -maximum_descent_mps
         ):
+            limit_fpm = round(maximum_descent_mps * 60.0 / FEET_TO_METERS, -1)
             if phase == "FINAL_TURN":
-                return "descent rate exceeded 3,150 fpm during FINAL_TURN"
-            return "descent rate exceeded 2,360 fpm"
+                return f"descent rate exceeded {limit_fpm:,.0f} fpm during FINAL_TURN"
+            return f"descent rate exceeded {limit_fpm:,.0f} fpm"
         if (
             phase in {"SEARCH", "ARMING", "INITIAL", "UPWIND", "BREAK", "DOWNWIND"}
             and not going_around

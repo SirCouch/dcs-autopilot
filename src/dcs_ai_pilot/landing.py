@@ -1293,10 +1293,22 @@ class LandingProfileExecutor:
         self._landing_weight_lb = statistics.median(self._landing_weight_samples)
         self._landing_weight_source = f"local F16LT aerodynamic estimate ({phase})"
 
+    def _final_speed_ceiling_kts(self, target_aoa_deg: float) -> float:
+        """The qualified human maximum, raised to on-speed for a heavier jet.
+
+        The human ceiling came from one field's passes at ordinary weights.
+        Capping a known heavy jet below its on-speed would push it toward the
+        high-AoA guard, so a stable weight estimate may raise the ceiling.
+        """
+
+        ceiling = self._human_final_speed.maximum
+        scheduled = on_speed_cas_kts(self._landing_weight_lb, target_aoa_deg)
+        return ceiling if scheduled is None else max(ceiling, scheduled)
+
     def _on_speed_target(self, telemetry: Telemetry, target_aoa_deg: float) -> float:
         """Select an on-speed target without learning an unsafe human error."""
 
-        qualified_upper = self._human_final_speed.maximum
+        qualified_upper = self._final_speed_ceiling_kts(target_aoa_deg)
         scheduled = on_speed_cas_kts(self._landing_weight_lb, target_aoa_deg)
         if scheduled is not None:
             return clamp(scheduled, 135.0, qualified_upper)
@@ -1369,7 +1381,7 @@ class LandingProfileExecutor:
         self._final_speed_kts = clamp(
             self._final_speed_kts + change,
             135.0,
-            self._human_final_speed.maximum,
+            self._final_speed_ceiling_kts(target_aoa_deg),
         )
         return self._final_speed_kts
 

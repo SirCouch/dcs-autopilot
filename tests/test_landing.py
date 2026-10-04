@@ -5,7 +5,7 @@ import statistics
 import unittest
 from dataclasses import replace
 
-from dcs_ai_pilot.f16lt import angle_diff, final_entry_gate_met
+from dcs_ai_pilot.f16lt import angle_diff, final_entry_gate_met, on_speed_cas_kts
 from dcs_ai_pilot.landing import LandingProfileExecutor
 from dcs_ai_pilot.mission import NM_M, MissionState, Runway, runway_geometry
 from dcs_ai_pilot.models import MPS_TO_KNOTS, AxisCommand, Telemetry, Vec3, clamp, wrap_radians
@@ -979,6 +979,18 @@ class LandingProfileTests(unittest.TestCase):
         )
         self.assertEqual(too_fast.control_stage, "GO_AROUND")
         self.assertIn("IAS", too_fast.go_around_reason or "")
+
+    def test_known_heavy_weight_raises_the_human_final_speed_ceiling(self) -> None:
+        profile = LandingProfileExecutor(RUNWAY)
+        human_maximum = profile._human_final_speed.maximum
+        self.assertEqual(profile._final_speed_ceiling_kts(11.0), human_maximum)
+        profile._landing_weight_lb = 20_000.0
+        self.assertEqual(profile._final_speed_ceiling_kts(11.0), human_maximum)
+        profile._landing_weight_lb = 44_000.0
+        heavy_on_speed = on_speed_cas_kts(44_000.0, 11.0)
+        assert heavy_on_speed is not None
+        self.assertGreater(heavy_on_speed, human_maximum)
+        self.assertAlmostEqual(profile._final_speed_ceiling_kts(11.0), heavy_on_speed)
 
     def test_final_uses_glidepath_feedforward_and_stronger_lineup(self) -> None:
         profile = LandingProfileExecutor(RUNWAY)
