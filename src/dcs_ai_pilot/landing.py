@@ -93,6 +93,8 @@ FINAL_TURN_MIN_PITCH_COMMAND = 0.0
 FINAL_TURN_FORWARD_SLEW_PER_S = 0.20
 FINAL_TURN_PULL_SLEW_PER_S = 2.50
 FINAL_TURN_AOA_PITCH_GAIN = 0.105
+# Vertical-speed margin above target beyond which AoA trim may not pull.
+FINAL_TURN_AOA_TRIM_RELEASE_MPS = 1.0
 FINAL_TURN_HIGH_AOA_GUARD_DEG = 14.0
 FINAL_TURN_HEIGHT_ERROR_GAIN = 0.050
 FINAL_TURN_VERTICAL_SPEED_PITCH_GAIN = 0.045
@@ -1760,6 +1762,18 @@ class LandingProfileExecutor:
                 and aoa_deg <= FINAL_TURN_HIGH_AOA_GUARD_DEG
                 and height_error_m > 0.0
                 and actual_vertical_speed < desired_vertical_speed
+            ):
+                aoa_correction = 0.0
+            # The mirror case, on roll-out. The 2026-10-04 Al Dhafra pass
+            # held +0.17 stick for 11-degree AoA after the vertical terms had
+            # floored at zero. As the wings came level that is more than 1 g:
+            # -25 to +1,316 fpm in 4.5 s, 100 ft over the target, and the
+            # trainer's go-around detector. Once the jet already climbs faster
+            # than its vertical-speed target, AoA trim may not pull further.
+            if (
+                aoa_correction > 0.0
+                and actual_vertical_speed
+                > desired_vertical_speed + FINAL_TURN_AOA_TRIM_RELEASE_MPS
             ):
                 aoa_correction = 0.0
         requested_pitch = clamp(

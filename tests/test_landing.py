@@ -2063,6 +2063,79 @@ class LandingProfileTests(unittest.TestCase):
         self.assertGreaterEqual(recorded_command.pitch, 0.30)
         self.assertAlmostEqual(recorded_command.pitch, on_target_command.pitch, delta=0.01)
 
+    def test_rollout_aoa_trim_does_not_pull_while_climbing_above_schedule(self) -> None:
+        """2026-10-04 Al Dhafra: 11-degree AoA trim held +0.17 stick on roll-out.
+
+        With the wings coming level that stick is more than 1 g: -25 to +1,316
+        fpm in 4.5 s, and the trainer's go-around detector fired on final.
+        """
+
+        runway = Runway(
+            airbase="Al Dhafra AFB",
+            designator="13",
+            heading_deg=0.0,
+            width_m=60.0,
+            length_m=3_475.8,
+            threshold_x_m=0.0,
+            threshold_y_m=10.0,
+            threshold_z_m=0.0,
+        )
+
+        def rollout_command(vertical_speed_fpm: float) -> AxisCommand:
+            profile = LandingProfileExecutor(runway, traffic_side="left")
+            profile.guidance(
+                telemetry(
+                    along_m=-1_574.2,
+                    lateral_m=-2_502.1,
+                    heading_deg=175.66,
+                    ias_kts=207.0,
+                    agl_ft=1_293.0,
+                    bank_deg=0.9,
+                    vertical_speed_fpm=-360.0,
+                ),
+                mission("DOWNWIND"),
+            )
+            profile.update(
+                telemetry(
+                    along_m=-3_096.5,
+                    lateral_m=-2_350.2,
+                    heading_deg=156.26,
+                    ias_kts=204.8,
+                    agl_ft=1_304.5,
+                    pitch_deg=6.1,
+                    bank_deg=-44.7,
+                    aoa_deg=8.9,
+                    vertical_speed_fpm=-105.0,
+                ),
+                mission("FINAL_TURN"),
+                dt=0.1,
+            )
+            command = AxisCommand()
+            for _ in range(30):
+                command = profile.update(
+                    telemetry(
+                        along_m=-2_811.3,
+                        lateral_m=-64.8,
+                        heading_deg=2.66,
+                        ias_kts=207.7,
+                        agl_ft=413.6,
+                        pitch_deg=9.2,
+                        bank_deg=-17.1,
+                        aoa_deg=9.4,
+                        vertical_speed_fpm=vertical_speed_fpm,
+                    ),
+                    mission("FINAL_TURN"),
+                    dt=0.1,
+                )
+            self.assertEqual(profile.last_guidance.control_stage, "FINAL_TURN")
+            self.assertLess(profile.last_guidance.target_agl_ft, 413.6)
+            return command
+
+        # Recorded: level, starting to climb, target below. No pull for AoA.
+        self.assertLessEqual(rollout_command(84.0).pitch, 0.02)
+        # Sinking faster than the schedule, the same AoA deficit still pulls.
+        self.assertGreater(rollout_command(-1_500.0).pitch, 0.15)
+
     def test_eleventh_live_pass_recaptures_spacing_and_prevents_midturn_deficit(self) -> None:
         """Reproduce the 1.40-NM downwind and 620-ft midturn state."""
 
