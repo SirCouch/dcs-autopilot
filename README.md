@@ -1091,10 +1091,13 @@ Read-only hook timing reports separately measure source installation, observatio
 and capture work to investigate those stalls. These diagnostic window maxima
 do not change flight-control limits or establish a cause by themselves.
 
-The independent `DCSAIPilotRefuelingHook.lua` captures friendly KC-135 service
-providers, or friendly mission groups when that API is absent, within 2 km of
-the occupied airborne F-16, using the mission API for
-pose, velocity and receiver fuel. It reads cockpit arguments 555 (AIR REFUEL
+The independent `DCSAIPilotRefuelingHook.lua` (v6) captures friendly tanker service
+providers within 2 km of the occupied airborne F-16, using the mission API for pose,
+velocity and receiver fuel. When that API is absent it falls back to friendly stock
+tanker types in mission groups. Each frame carries the tanker's real type;
+compatibility is decided in Python from `refueling_stations.py`. It also logs a 1 Hz
+directory of every friendly tanker at any range for `list_tankers` and the join-up.
+Copy it into the profile's `Scripts\Hooks` folder and restart DCS after updating it. It reads cockpit arguments 555 (AIR REFUEL
 switch), 113 (RDY), 114 (AR/NWS) and 115 (DISC) from the installed F-16 definitions.
 It runs only in offline, non-track sessions and has no command socket or cockpit
 action. It preserves the landing hook and existing Export callbacks. Capture
