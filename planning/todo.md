@@ -152,7 +152,8 @@ already follow this pattern.
   - Bind the tanker without "no other aircraft within 2 km".
   - Do not depend on English subtitles where possible.
   - Remove the literal `radio_observer_available: true`.
-- [ ] **Rendezvous and join-up**, a new phase.
+- [x] **Rendezvous and join-up**, a new phase (`refueling_rendezvous.py`, MCP
+  `prepare_tanker_rendezvous`; offline only, live shadow still to do).
   - Intercept the tanker track from any distance, then move to observation and
     precontact.
   - Offline simulator first, then shadow.

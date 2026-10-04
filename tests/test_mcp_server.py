@@ -68,6 +68,14 @@ class FakeSession:
         self.calls.append(("cancel_refueling", reason))
         return {"refueling_profile": None, "armed": False}
 
+    def prepare_tanker_rendezvous(self, tanker_id, log_path):
+        self.calls.append(("rendezvous", tanker_id, log_path))
+        return {"tanker_rendezvous": {"active": True}, "armed": False}
+
+    def cancel_tanker_rendezvous(self):
+        self.calls.append(("cancel_rendezvous",))
+        return {"tanker_rendezvous": {"active": False}, "armed": False}
+
     def disarm(self, reason):
         self.calls.append(("disarm", reason))
         return {"armed": False}
@@ -99,6 +107,8 @@ class MCPServerTests(unittest.TestCase):
                 "prepare_refueling_profile",
                 "cancel_refueling_profile",
                 "list_tankers",
+                "prepare_tanker_rendezvous",
+                "cancel_tanker_rendezvous",
                 "arm_flight_control",
                 "disarm_flight_control",
             },
@@ -118,6 +128,14 @@ class MCPServerTests(unittest.TestCase):
         self.assertFalse(by_name["cancel_refueling_profile"].annotations.destructive_hint)
         self.assertTrue(by_name["list_tankers"].annotations.read_only_hint)
         self.assertFalse(by_name["list_tankers"].annotations.destructive_hint)
+        self.assertFalse(by_name["prepare_tanker_rendezvous"].annotations.read_only_hint)
+        self.assertFalse(by_name["prepare_tanker_rendezvous"].annotations.destructive_hint)
+
+    def test_tanker_rendezvous_tools_never_arm(self) -> None:
+        self.assertFalse(mcp_server.prepare_tanker_rendezvous("Arco")["armed"])
+        self.assertEqual(self.session.calls[-1], ("rendezvous", "Arco", ""))
+        self.assertFalse(mcp_server.cancel_tanker_rendezvous()["armed"])
+        self.assertEqual(self.session.calls[-1], ("cancel_rendezvous",))
 
     def test_tool_handlers_control_the_active_session(self) -> None:
         self.assertFalse(mcp_server.get_flight_status()["armed"])

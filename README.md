@@ -890,6 +890,32 @@ airport coverage must be reported explicitly; a simulator pass cannot fill a
 missing live-flight result. Missing geometry or an unsuitable field must be
 reported rather than silently guessed.
 
+### Refueling with any tanker, from anywhere
+
+These changes are offline-tested only.
+
+- **Finding tankers.** Refueling hook v6 logs a 1 Hz directory of every
+  friendly tanker at any range. The read-only MCP tool `list_tankers` shows
+  each tanker's type, callsign, distance, bearing, altitude, speed and track,
+  and whether the F-16 can refuel from it.
+- **Station table.** `refueling_stations.py` sets each tanker type's method
+  and stations. The KC-135 is a calibrated boom station; its accepted contact
+  calibration now ships in `src/dcs_ai_pilot/calibrations/`. Drogue tankers
+  (KC135MPRS, KC130, S-3B Tanker, IL-78M) are refused as incompatible, and
+  unknown types as uncalibrated.
+- **Join-up.** `prepare_tanker_rendezvous` flies the normal cruise controller
+  from any position to an observation point about 200 m behind and 30 m
+  below the tanker, which is inside the refueling arming corridor. The stages
+  are intercept, conversion, trail 1 NM behind, and a slow approach on a
+  straight tanker leg only.
+  - It never arms, and refueling still needs its own preparation and arming.
+  - Closing inside 120 m or stale tanker data stops it and disarms.
+- **Fuel target.** A jet arriving above an absolute fuel target (external
+  tanks) now fills until flow stops instead of disconnecting at once.
+- **Radio binding.** A radio clearance addressed to the receiver binds even
+  with other aircraft near the tanker. Unaddressed clearances still need the
+  isolated pair.
+
 Air-to-air refueling is now a separate development track running alongside
 landing. The experimental F-16/KC-135 controller starts at **Ready Precontact**
 and implements precontact stabilization, clearance gating, bounded closure,

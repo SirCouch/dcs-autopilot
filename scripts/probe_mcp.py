@@ -44,6 +44,8 @@ async def probe() -> None:
             "prepare_refueling_profile",
             "cancel_refueling_profile",
             "list_tankers",
+            "prepare_tanker_rendezvous",
+            "cancel_tanker_rendezvous",
             "arm_flight_control",
             "disarm_flight_control",
         }

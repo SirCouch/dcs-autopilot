@@ -392,6 +392,38 @@ def list_tankers(log_path: str = "") -> dict[str, Any]:
 
 
 @server.tool(
+    title="Join a DCS tanker",
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+    ),
+)
+def prepare_tanker_rendezvous(tanker_id: str, log_path: str = "") -> dict[str, Any]:
+    """Fly the cruise controller from anywhere to an observation point behind a tanker.
+
+    The stages are intercept, conversion onto the tanker's track, trail 1 NM
+    behind, and, on a straight tanker leg only, a slow approach to about
+    200 m behind and 30 m below. COMPLETE means the jet is inside the
+    refueling profile's arming corridor. This only changes the cruise
+    directive and never arms: arming still needs the exact personal phrase.
+    Refueling still needs its own preparation and arming. Get ``tanker_id``
+    from list_tankers. A manual directive or hold cancels the join-up; stale
+    tanker data or closing inside 120 m stops it and disarms.
+    """
+    return _require_session().prepare_tanker_rendezvous(tanker_id, log_path)
+
+
+@server.tool(
+    title="Cancel DCS tanker join-up",
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+    ),
+)
+def cancel_tanker_rendezvous() -> dict[str, Any]:
+    """Stop the tanker join-up; the last join-up directive keeps being flown."""
+    return _require_session().cancel_tanker_rendezvous()
+
+
+@server.tool(
     title="Cancel DCS refueling",
     annotations=ToolAnnotations(
         readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False,

@@ -46,10 +46,12 @@ from .refueling import encode_refueling_command
 from .refueling_control import RefuelingConfig
 from .refueling_feed import RefuelingFeed
 from .refueling_profile import RefuelingProfile
+from .refueling_rendezvous import RendezvousProfile
 from .refueling_setup import RefuelingSetupClient
 from .refueling_stations import station_for
 from .runway_suitability import choose_traffic_side, isa_density_ratio
 from .safety import SafetyGate
+from .tanker_directory import TankerDirectorySource, latest_tanker_directory, newest_dcs_log
 from .theater import detect_theater_map
 
 ARM_CONFIRMATION = "ARM DCS AI PILOT"
@@ -140,6 +142,9 @@ class FlightSession:
         self._recovery_profile: RunwayRecoveryExecutor | None = None
         self._profile_guidance: LandingGuidance | RecoveryGuidance | None = None
         self._refueling_profile: RefuelingProfile | None = None
+        # Tanker join-up: rewrites the cruise directive from the tanker directory.
+        self._rendezvous: RendezvousProfile | None = None
+        self._rendezvous_failure: str | None = None
         self._refueling_radio_thread: Thread | None = None
 
     def start(self) -> None:
@@ -217,6 +222,7 @@ class FlightSession:
                 raise FlightSessionError(
                     "cancel the prepared landing/recovery profile before setting a manual directive"
                 )
+            self._rendezvous = None
             self.directive = FlightDirective(
                 heading_deg=validated.heading_deg,
                 altitude_ft=validated.altitude_ft,
@@ -229,6 +235,7 @@ class FlightSession:
     def hold_current_flight(self) -> dict[str, Any]:
         with self._lock:
             self._require_no_refueling_locked()
+            self._rendezvous = None
             if self._landing_profile is not None or self._recovery_profile is not None:
                 raise FlightSessionError(
                     "cancel the prepared landing/recovery profile before selecting a manual hold"
@@ -450,6 +457,48 @@ class FlightSession:
             self._refueling_profile = profile
             self._last_command = AxisCommand()
             self._last_error = None
+            return self._status_locked(time.monotonic())
+
+    def prepare_tanker_rendezvous(self, tanker_id: str, log_path: str = "") -> dict[str, Any]:
+        """Fly the cruise controller to an observation point behind a tanker.
+
+        This only changes where the normal cruise controller flies; it does not
+        arm. When it reports COMPLETE, the jet is inside the refueling profile's
+        arming corridor, ready for a separate prepare and arm.
+        """
+
+        with self._lock:
+            if not self._running:
+                raise FlightSessionError("a running flight session is required")
+            self._require_no_refueling_locked()
+            if self._landing_profile is not None or self._recovery_profile is not None:
+                raise FlightSessionError("cancel landing/recovery before a tanker join-up")
+            path = Path(log_path) if log_path else newest_dcs_log()
+            if path is None or not path.is_file():
+                raise FlightSessionError("no DCS log found; supply log_path")
+            directory = latest_tanker_directory(path)
+            if directory is None:
+                raise FlightSessionError(
+                    "no tanker directory logged yet; install refueling hook v6 and occupy an F-16")
+            tanker = directory.find(tanker_id)
+            if tanker is None:
+                available = ", ".join(item.unit_id for item in directory.tankers) or "none"
+                raise FlightSessionError(f"tanker {tanker_id!r} not found; available: {available}")
+            if tanker.compatibility is not None:
+                raise FlightSessionError(tanker.compatibility)
+            source = TankerDirectorySource(path)
+            # Seed with what was just read so the first tick has data; its age is
+            # still checked against model time on every update.
+            source.latest = directory
+            self._rendezvous = RendezvousProfile(source, tanker_id)
+            self._rendezvous_failure = None
+            return self._status_locked(time.monotonic())
+
+    def cancel_tanker_rendezvous(self) -> dict[str, Any]:
+        """Stop the join-up; the last join-up directive keeps being flown."""
+
+        with self._lock:
+            self._rendezvous = None
             return self._status_locked(time.monotonic())
 
     def cancel_refueling_profile(
@@ -821,6 +870,14 @@ class FlightSession:
                         )
                         self._profile_guidance = self._recovery_profile.last_guidance
                     elif self._landing_profile is None:
+                        if self._rendezvous is not None:
+                            try:
+                                self.directive = self._rendezvous.directive(telemetry)
+                            except ValueError as exc:
+                                # A failed join-up must not keep re-raising each tick.
+                                self._rendezvous_failure = str(exc)
+                                self._rendezvous = None
+                                raise
                         command = self.controller.update(telemetry, self.directive, dt=dt)
                     else:
                         mission = self._require_fresh_mission_locked(now)
@@ -885,6 +942,8 @@ class FlightSession:
             self._active_controller_locked().reset()
             self._landing_profile = None
             self._recovery_profile = None
+            # A rewound mission timeline invalidates the selected tanker.
+            self._rendezvous = None
             self._profile_guidance = None
             self._close_refueling_profile_locked()
             self._latch_disarm_locked("DCS model time reset; re-arm is required")
@@ -1629,6 +1688,11 @@ class FlightSession:
             },
             "refueling_profile": None if self._refueling_profile is None
             else self._refueling_profile.status(now),
+            "tanker_rendezvous": {
+                "active": self._rendezvous is not None,
+                "last_failure": self._rendezvous_failure,
+                **({} if self._rendezvous is None else self._rendezvous.summary()),
+            },
             "bridge_release": {
                 "pending": self._release_requested_at is not None,
                 "last": None if self._bridge_release is None else dict(self._bridge_release),
