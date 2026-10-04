@@ -6,6 +6,7 @@ local now, modelTime, multiplayer, track = 10, 100, false, false
 local callbacks, packets, dispatched, maximumLength = nil, {}, 0, 0
 local diagnostics = {}
 local radioPackets = {}
+local tankerLines = {}
 local timingPackets, wallTime, installDelay, captureDelay = {}, 1000, 0, 0
 local priorSocket, priorRequire = package.loaded.socket, require
 package.loaded.socket = {gettime=function() return wallTime end,
@@ -33,6 +34,10 @@ environment.env = { mission={coalition={blue={country={{plane={group={{units={
 }}}}}}}}}, info=function(message)
     if string.sub(message, 1, 25) == "DCS_AI_PILOT_REFUEL_DIAG|" then
         diagnostics[#diagnostics+1] = message
+        return
+    end
+    if string.sub(message, 1, 21) == "DCS_AI_PILOT_TANKERS|" then
+        tankerLines[#tankerLines+1] = string.sub(message, 22)
         return
     end
     local prefix = "DCS_AI_PILOT_REFUEL|"
@@ -118,6 +123,17 @@ callbacks.onSimulationFrame()
 now, modelTime = now + .06, modelTime + .06
 callbacks.onSimulationFrame()
 assert(#packets == 1, "second pose should produce exactly one capture")
+-- v6: the frame carries the tanker's real type; the radio flag is evidence,
+-- false until DCS has delivered a radio callback.
+assert(string.find(packets[1], '"aircraft":"KC-135"', 1, true), "tanker type from getTypeName")
+assert(string.find(packets[1], '"radio_observer_available":false', 1, true),
+       "radio observer must not be claimed before any callback")
+assert(string.find(packets[1], '"hook_version":6', 1, true))
+-- v6: a 1 Hz directory of every friendly tanker at any range.
+assert(#tankerLines == 1, "expected one tanker directory line, got " .. #tankerLines)
+assert(string.find(tankerLines[1], '"schema":"DCSAI_TANKERS/1"', 1, true))
+assert(string.find(tankerLines[1], '"aircraft":"KC-135","callsign":"Texaco11"', 1, true))
+assert(string.find(tankerLines[1], '"distance_m":66.1', 1, true), tankerLines[1])
 callbacks.onRadioCommand({event=123, recipient="Texaco"})
 callbacks.onRadioMessage('Texaco: cleared contact', 5)
 assert(#radioPackets == 2 and string.find(radioPackets[1], '"onRadioCommand"', 1, true))
@@ -126,6 +142,7 @@ assert(radioPackets[2]:find('"receiver_radios"', 1, true)
     and radioPackets[2]:find('"COM1/UHF"', 1, true), "independent cockpit radio readback")
 assert(string.find(packets[#packets], '"ready_precontact":false', 1, true),
        "unqualified native callback text must not authorize control")
+local radioFrameAt = #packets
 local originalCallbacks = 0
 Message = {wMsgLeaderReadyPreContact=11, wMsgTankerClearedContact=12,
            wMsgTankerReturnPreContact=13, wMsgTankerBreakawayBreakaway=14}
@@ -141,6 +158,8 @@ local function msg(event, sender, recipient)
 end
 now, modelTime = now + .06, modelTime + .06
 callbacks.onSimulationFrame()
+assert(#packets > radioFrameAt and string.find(packets[#packets],
+       '"radio_observer_available":true', 1, true), "callback delivery is now evidenced")
 assert(panel.onMsgStart(msg(11, ownComm, tankerComm), ownComm, "ready") == "start")
 assert(panel.onMsgEvent(12, tankerComm) == "event")
 assert(originalCallbacks == 2, "observer must preserve original callback and return values")
@@ -214,6 +233,17 @@ local otherReceiver = setmetatable({getID=function() return 900 end}, {__index=r
 neighbors = {receiver, tanker, otherReceiver}
 assert(string.find(tick(), '"ready_precontact":false', 1, true),
        "native subtitles must not authorize a pair with another possible receiver nearby")
+-- An addressed clearance names this receiver, so a nearby aircraft no longer
+-- blocks the binding; the tanker callsign must still be unambiguous.
+callbacks.onRadioMessage("PLAYER: ready pre-contact", 2.81)
+callbacks.onRadioMessage("TANKER (Texaco1-1): Colt 1, Texaco1-1, cleared contact", 3)
+local addressedFrame = tick()
+assert(string.find(addressedFrame, '"ready_precontact":true', 1, true),
+       "addressed clearance must bind despite another aircraft nearby")
+assert(string.find(addressedFrame, '"clearance":"cleared"', 1, true))
+callbacks.onRadioMessage("TANKER (Texaco1-1): cleared contact", 3)
+assert(string.find(tick(), '"ready_precontact":false', 1, true),
+       "a later unaddressed clearance falls back to the isolation rule")
 neighbors = {receiver, tanker, setmetatable({getID=function() return 901 end}, {__index=tanker})}
 assert(string.find(tick(), '"ready_precontact":false', 1, true), "ambiguous tanker callsign must fail closed")
 neighbors = {receiver, tanker}
@@ -324,6 +354,12 @@ callbacks, require, package.loaded.socket = measuredCallbacks, priorRequire, pri
 if outputPath then
     local file = assert(io.open(outputPath, "w"))
     file:write(packets[1], "\n")
+    file:close()
+    -- v6 tanker directory lines, as they appear in dcs.log.
+    file = assert(io.open(outputPath .. ".tankers.log", "w"))
+    for _, line in ipairs(tankerLines) do
+        file:write("INFO    SCRIPTING (Main): DCS_AI_PILOT_TANKERS|", line, "\n")
+    end
     file:close()
 end
 if timingOutputPath then

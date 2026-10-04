@@ -1,5 +1,8 @@
--- DCSAIPilotRefuelingHook v5
--- Read-only offline F-16/KC-135 capture. No command socket or aircraft actions.
+-- DCSAIPilotRefuelingHook v6
+-- Read-only offline F-16/tanker capture. No command socket or aircraft actions.
+-- v6 reports each tanker's real type, logs a 1 Hz directory of every friendly
+-- tanker at any range, and binds addressed radio clearances without requiring
+-- the tanker to be isolated from other aircraft.
 -- Install independently of the landing hook. Structured log relay works even
 -- when DCS executes scripting calls but discards their return values.
 local Hook = { nextPoll = 0, nextInstall = 0, generation = 0, nextDiagnostic = 0 }
@@ -106,6 +109,8 @@ end
 -- communicator:getUnit(). Absence of these APIs leaves clearance unknown.
 local radio = nil
 local radioObserverAvailable = false
+-- Evidence, not assumption: set once DCS has delivered a radio callback.
+local radioCallbackObserved = false
 local function offline()
     return call(DCS and DCS.isMultiplayer) == false and call(DCS and DCS.isServer) == true
         and call(DCS and DCS.isTrackPlaying) == false
@@ -138,7 +143,8 @@ local function observeNativeRadio(message)
     local sender, body = string.match(message, "^TANKER %(([%w%-]+)%): (.+)$")
     if sender ~= radio.tankerName then return end
     local addressed = radio.receiverCallsign .. ", " .. radio.tankerName .. ", "
-    if string.sub(body, 1, #addressed) == addressed then body=string.sub(body, #addressed+1) end
+    local isAddressed = string.sub(body, 1, #addressed) == addressed
+    if isAddressed then body=string.sub(body, #addressed+1) end
     local states = {["cleared contact"]="cleared", ["return pre-contact"]="return_precontact",
                     ["disconnect"]="disconnect", ["transfer complete"]="disconnect",
                     ["breakaway, breakaway!"]="breakaway"}
@@ -146,7 +152,7 @@ local function observeNativeRadio(message)
     -- "chicks in tow" and "proceed to pre-contact" never authorize contact.
     if string.find(body, "^chicks in tow,") or string.find(body, "^chiks in tow,")
         or string.find(body, "^proceed to pre%-contact") then state="return_precontact" end
-    if state then radio.clearance, radio.clearanceTime=state, now end
+    if state then radio.clearance, radio.clearanceTime, radio.addressed = state, now, isAddressed end
 end
 -- User hooks have isolated Lua environments. These documented native callbacks
 -- work without reaching into the GUI panel's package.loaded table. Preserve
@@ -196,6 +202,7 @@ function Hook.onRadioCommand(message)
     pcall(captureRadioCallback, "onRadioCommand", message)
 end
 function Hook.onRadioMessage(message, duration)
+    radioCallbackObserved = true
     pcall(captureRadioCallback, "onRadioMessage", message, duration)
     pcall(observeNativeRadio, message)
 end
@@ -288,7 +295,32 @@ if not DCSAIPilotRefuelCapture then
         if type(value) ~= "string" then return nil end
         return string.gsub(value, "[%s%-]", "")
     end
-    local function nativePairMatches(receiver, tanker, label, receiverLabel, aircraft)
+    -- Stock DCS tanker types, used only when service providers are unavailable.
+    local KNOWN_TANKERS = {["KC-135"]=true, KC135MPRS=true, KC130=true,
+                           ["S-3B Tanker"]=true, ["IL-78M"]=true}
+    local lastDirectory = -1e9
+    local function emitTankerDirectory(receiver, tankers, missionId, modelTime)
+        if modelTime - lastDirectory < 1 then return end
+        lastDirectory = modelTime
+        local point = receiver:getPosition().p
+        local rows = {}
+        for _, unit in ipairs(tankers) do
+            if unit:inAir() then
+                local pose = unit:getPosition()
+                local callsign = type(unit.getCallsign) == "function" and unit:getCallsign() or ""
+                local dx, dy, dz = pose.p.x-point.x, pose.p.y-point.y, pose.p.z-point.z
+                rows[#rows+1] = '{"unit_id":' .. quote(unit:getName()) .. ',"aircraft":'
+                    .. quote(unit:getTypeName()) .. ',"callsign":' .. quote(callsign)
+                    .. ',"position_m":' .. vector(pose.p) .. ',"velocity_mps":' .. vector(unit:getVelocity())
+                    .. ',"forward":' .. vector(pose.x)
+                    .. ',"distance_m":' .. string.format("%.1f", math.sqrt(dx*dx+dy*dy+dz*dz)) .. '}'
+            end
+        end
+        env.info('DCS_AI_PILOT_TANKERS|{"schema":"DCSAI_TANKERS/1","mission_id":' .. quote(missionId)
+            .. ',"model_time":' .. modelTime .. ',"receiver_position_m":' .. vector(point)
+            .. ',"tankers":[' .. table.concat(rows, ",") .. ']}', false)
+    end
+    local function nativePairMatches(receiver, tanker, label, receiverLabel, aircraft, addressed)
         if type(receiver.getCallsign) ~= "function" or type(tanker.getCallsign) ~= "function" then return false end
         local receiverName, flight = string.match(receiver:getCallsign() or "", "^(%a+)(%d)%d$")
         if not receiverName or receiverName..flight ~= normalizeCallsign(receiverLabel) then return false end
@@ -296,9 +328,12 @@ if not DCSAIPilotRefuelCapture then
         local matches = 0
         local point = tanker:getPosition().p
         for _, unit in ipairs(aircraft) do
-            if unit:getTypeName() == "KC-135" and type(unit.getCallsign) == "function"
+            if unit:getTypeName() == tanker:getTypeName() and type(unit.getCallsign) == "function"
                 and normalizeCallsign(unit:getCallsign()) == normalizeCallsign(label) then matches=matches+1 end
-            if unit:getID() ~= receiver:getID() and unit:getID() ~= tanker:getID() and unit:inAir() then
+            -- An unaddressed clearance could be meant for another receiver, so it
+            -- binds only to an isolated pair. An addressed one names this receiver.
+            if not addressed and unit:getID() ~= receiver:getID() and unit:getID() ~= tanker:getID()
+                and unit:inAir() then
                 local p = unit:getPosition().p
                 if (p.x-point.x)^2+(p.y-point.y)^2+(p.z-point.z)^2 < 2000^2 then return false end
             end
@@ -307,7 +342,7 @@ if not DCSAIPilotRefuelCapture then
     end
     function DCSAIPilotRefuelCapture(receiverId, missionId, modelTime, ownshipJson, signalsJson,
                                     radioReceiver, radioTanker, clearance, clearanceTime,
-                                    nativeRadio, receiverCallsign)
+                                    nativeRadio, receiverCallsign, clearanceAddressed)
         if not coalition or not env then return end
         local receiver = nil
         -- The GUI slot ID is the mission-editor unitId. Runtime object IDs can
@@ -342,16 +377,19 @@ if not DCSAIPilotRefuelCapture then
         else
             -- The GUI exposes service providers on some builds but mission
             -- scripting only exposes coalition groups. Limit this fallback to
-            -- friendly KC-135 airframes; actual radio clearance is still required.
+            -- friendly stock tanker types; actual radio clearance is still required.
             for _, unit in ipairs(aircraft) do
-                if unit:getTypeName() == "KC-135" then tankers[#tankers+1] = unit end
+                if KNOWN_TANKERS[unit:getTypeName()] then tankers[#tankers+1] = unit end
             end
         end
+        tankers = tankers or {}
+        pcall(emitTankerDirectory, receiver, tankers, missionId, modelTime)
         local nearby = 0
-        for _, tanker in ipairs(tankers or {}) do
+        for _, tanker in ipairs(tankers) do
             -- Service provider list belongs to the receiver's coalition. Do not
-            -- enumerate unrelated aircraft or infer compatibility from a name.
-            if tanker:getTypeName() == "KC-135" and tanker:inAir() then
+            -- enumerate unrelated aircraft. Compatibility is decided in Python
+            -- from the tanker's real type.
+            if tanker:inAir() then
                 local pose = tanker:getPosition()
                 local dx, dy, dz = pose.p.x-receiverPoint.x, pose.p.y-receiverPoint.y, pose.p.z-receiverPoint.z
                 if dx*dx + dy*dy + dz*dz < 2000*2000 then
@@ -369,7 +407,8 @@ if not DCSAIPilotRefuelCapture then
                         sequence = sequence + 1
                         local matchedRadio = receiverId == radioReceiver and (
                             (not nativeRadio and id == radioTanker) or
-                            (nativeRadio and nativePairMatches(receiver, tanker, radioTanker, receiverCallsign, aircraft)))
+                            (nativeRadio and nativePairMatches(receiver, tanker, radioTanker,
+                                receiverCallsign, aircraft, clearanceAddressed)))
                         if nativeRadio and receiverId == radioReceiver and not matchedRadio then
                             diagnostic("native radio identity or isolated receiver/tanker pair not verified", modelTime)
                         end
@@ -381,7 +420,7 @@ if not DCSAIPilotRefuelCapture then
                             .. ',"clearance":' .. quote(matchedRadio and clearance or "unknown")
                             .. ',"clearance_time":' .. (matchedRadio and clearanceTime or "null") .. ','
                             .. signalsJson .. ',"ownship":' .. ownshipJson
-                            .. ',"tanker":{"unit_id":' .. quote(id) .. ',"aircraft":"KC-135",'
+                            .. ',"tanker":{"unit_id":' .. quote(id) .. ',"aircraft":' .. quote(tanker:getTypeName()) .. ','
                             .. '"position_m":' .. vector(pose.p) .. ',"velocity_mps":' .. vector(tanker:getVelocity())
                             .. ',"forward":' .. vector(pose.x) .. ',"up":' .. vector(pose.y)
                             .. ',"right":' .. vector(pose.z) .. ',"angular_velocity_rps":' .. vector(omega) .. '}}'
@@ -390,7 +429,7 @@ if not DCSAIPilotRefuelCapture then
                 end
             end
         end
-        if nearby == 0 then diagnostic("no friendly airborne KC-135 within 2000 m", modelTime) end
+        if nearby == 0 then diagnostic("no friendly airborne tanker within 2000 m", modelTime) end
     end
 end
 ]==]
@@ -475,17 +514,19 @@ local function captureFrame()
     -- a lit RDY lamp does NOT prove the Ready Precontact radio call occurred.
     local signals = '"door_open":' .. json(lit(555)) .. ',"contact":' .. json(lit(114))
         .. ',"ready_lamp":' .. json(lit(113)) .. ',"disconnect_lamp":' .. json(lit(115))
-        .. ',"radio_observer_available":true,"structured_radio_available":' .. json(radioObserverAvailable)
-        .. ',"hook_version":5'
+        .. ',"radio_observer_available":' .. json(radioCallbackObserved)
+        .. ',"structured_radio_available":' .. json(radioObserverAvailable)
+        .. ',"hook_version":6'
     local missionId = tostring(Hook.generation) .. ":" .. tostring(call(DCS.getMissionFilename) or "unknown")
     local code = string.format(
         "if DCSAIPilotRefuelCapture then local ok,err=pcall(DCSAIPilotRefuelCapture,"
-        .. "%d,%q,%.9g,%q,%q,%d,%q,%q,%q,%s,%q);if not ok and env then "
+        .. "%d,%q,%.9g,%q,%q,%d,%q,%q,%q,%s,%q,%s);if not ok and env then "
         .. "env.info('DCS_AI_PILOT_REFUEL_DIAG|'..tostring(err),false) end end",
         tonumber(id), missionId, modelTime, json(telemetry), signals,
         radio and radio.ready and radio.receiverId or -1, radio and radio.tankerName or "",
         radio and radio.clearance or "unknown", json(radio and radio.clearanceTime),
-        tostring(radio and radio.native == true or false), radio and radio.receiverCallsign or "")
+        tostring(radio and radio.native == true or false), radio and radio.receiverCallsign or "",
+        tostring(radio and radio.addressed == true or false))
     finishPhase("prepare_s", prepareStarted)
     local captureStarted = timingNow()
     dispatch(code)

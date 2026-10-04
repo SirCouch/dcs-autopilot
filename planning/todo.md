@@ -128,7 +128,8 @@ already follow this pattern.
 
 ## Phase 3: portable refueling decisions
 
-- [ ] **Tanker discovery tool** (read-only MCP and CLI).
+- [x] **Tanker discovery tool** (read-only MCP `list_tankers`; refueling hook v6
+  logs a 1 Hz directory of every friendly tanker at any range).
   - List every tanker in the mission at any distance, with type, callsign,
     frequency, altitude, speed and track.
   - Drop the requirement to type an exact unit name.
@@ -144,7 +145,9 @@ already follow this pattern.
   at contact; otherwise the jet fills until flow stops. `target_fuel_fraction` 0.85 of internal fuel
   disconnects at once with external tanks. Use the relative fuel gain or
   full-tank detection.
-- [ ] **Radio robustness.**
+- [x] **Radio robustness** (partly). Addressed clearances bind without the 2 km
+  isolation rule, and the radio flag is evidence-based. The English subtitle parser
+  remains the fallback where DCS hides the structured callbacks.
   - Use the structured path where available.
   - Bind the tanker without "no other aircraft within 2 km".
   - Do not depend on English subtitles where possible.

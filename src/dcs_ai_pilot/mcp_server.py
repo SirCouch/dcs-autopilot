@@ -17,6 +17,7 @@ from .overlay_process import OverlaySupervisor, overlay_autostart_enabled
 from .practice import PracticeClient
 from .refueling_calibration import load_contact_calibration
 from .session import ARM_CONFIRMATION, FlightSession, FlightSessionError
+from .tanker_directory import latest_tanker_directory, newest_dcs_log
 
 INSTRUCTIONS = (
     "Controls only a virtual F-16 in an offline DCS practice mission. Always call "
@@ -357,6 +358,37 @@ def prepare_refueling_profile(
         throttle_trim=throttle_trim,
         max_tanker_angular_rate_rps=max_tanker_angular_rate_rps,
     )
+
+
+@server.tool(
+    title="List DCS tankers",
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+    ),
+)
+def list_tankers(log_path: str = "") -> dict[str, Any]:
+    """List every friendly tanker the refueling hook has seen, at any range.
+
+    Read-only. It reads the newest dcs.log (or ``log_path``). Each tanker shows
+    type, callsign, distance, altitude, speed, track and bearing, and whether
+    the F-16 can refuel from it (a calibrated boom) or why not. It needs
+    refueling hook v6 and an occupied F-16. The ``unit_id`` is the
+    ``tanker_id`` for prepare_refueling_profile.
+    """
+    path = Path(log_path) if log_path else newest_dcs_log()
+    if path is None or not path.is_file():
+        return {"available": False, "reason": "no DCS log found; supply log_path"}
+    directory = latest_tanker_directory(path)
+    if directory is None:
+        return {
+            "available": False,
+            "log_path": str(path),
+            "reason": (
+                "no tanker directory logged yet; install refueling hook v6 "
+                "and occupy an F-16"
+            ),
+        }
+    return {"available": True, "log_path": str(path), **directory.summary()}
 
 
 @server.tool(

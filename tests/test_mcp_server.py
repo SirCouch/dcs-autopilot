@@ -98,6 +98,7 @@ class MCPServerTests(unittest.TestCase):
                 "cancel_landing_profile",
                 "prepare_refueling_profile",
                 "cancel_refueling_profile",
+                "list_tankers",
                 "arm_flight_control",
                 "disarm_flight_control",
             },
@@ -115,6 +116,8 @@ class MCPServerTests(unittest.TestCase):
         self.assertFalse(by_name["prepare_refueling_profile"].annotations.read_only_hint)
         self.assertFalse(by_name["prepare_refueling_profile"].annotations.destructive_hint)
         self.assertFalse(by_name["cancel_refueling_profile"].annotations.destructive_hint)
+        self.assertTrue(by_name["list_tankers"].annotations.read_only_hint)
+        self.assertFalse(by_name["list_tankers"].annotations.destructive_hint)
 
     def test_tool_handlers_control_the_active_session(self) -> None:
         self.assertFalse(mcp_server.get_flight_status()["armed"])
