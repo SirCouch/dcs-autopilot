@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from threading import RLock
 from typing import Any, Literal
 
@@ -14,6 +15,7 @@ from .config import RuntimeConfig, runtime_config_from_environment
 from .models import FlightDirective
 from .overlay_process import OverlaySupervisor, overlay_autostart_enabled
 from .practice import PracticeClient
+from .refueling_calibration import load_contact_calibration
 from .session import ARM_CONFIRMATION, FlightSession, FlightSessionError
 
 INSTRUCTIONS = (
@@ -320,6 +322,9 @@ def cancel_landing_profile(
 def prepare_refueling_profile(
     tanker_id: str, log_path: str = "", precontact_only: bool = True,
     maximum_duration_s: float = 10, radio_mission: str | None = None,
+    contact_calibration: str = "", target_fuel_gain: float | None = None,
+    target_fuel_fraction: float | None = None, throttle_trim: float | None = None,
+    max_tanker_angular_rate_rps: float = .035,
 ) -> dict[str, Any]:
     """Prepare disarmed F-16/KC-135 shadow guidance from newly appended DCS frames.
 
@@ -330,11 +335,27 @@ def prepare_refueling_profile(
     after arming and a stable precontact hold; it never sends radio while disarmed.
     Arming remains a separate destructive tool with the exact personal phrase.
     A new preparation is required after log rotation or mission reset.
+
+    The station comes from the tanker type's calibrated table.
+    ``contact_calibration`` is the path to a different accepted calibration
+    file. ``target_fuel_gain`` disconnects after that fraction of internal
+    capacity has transferred. Without it, the jet fills to
+    ``target_fuel_fraction``, or until flow stops if it arrived above that.
+    ``throttle_trim`` only seeds the throttle integrator, which learns the
+    jet's real trim.
     """
+    contact_m = None
+    if contact_calibration:
+        contact_m, _ = load_contact_calibration(Path(contact_calibration), tanker_id=tanker_id)
     return _require_session().prepare_refueling_profile(
         tanker_id, log_path, precontact_only=precontact_only,
         maximum_duration_s=maximum_duration_s,
         radio_mission=radio_mission,
+        contact_m=contact_m,
+        target_fuel_gain=target_fuel_gain,
+        target_fuel_fraction=target_fuel_fraction,
+        throttle_trim=throttle_trim,
+        max_tanker_angular_rate_rps=max_tanker_angular_rate_rps,
     )
 
 

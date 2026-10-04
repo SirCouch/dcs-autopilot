@@ -1,0 +1,147 @@
+{
+  "schema": "DCSAI_REFUEL_CONTACT_CALIBRATION/1",
+  "source_kind": "tacview_ai_receiver",
+  "scope": "aircraft_pair",
+  "tanker_id": null,
+  "tanker_type": "KC-135",
+  "receiver_type": "F-16C_50",
+  "evidence_note": "Geometric: DCS AI F-16C_50 refuelling holds inside the boom box. Assumes the AI refuelling point equals the player's boom contact geometry; a player contact capture supersedes this.",
+  "contact_detection": {
+    "min_hold_s": 10.0,
+    "max_hold_speed_mps": 0.3,
+    "max_receiver_disagreement_m": 1.0,
+    "box_m": {
+      "x": [
+        -45.0,
+        -12.0
+      ],
+      "y": [
+        -16.0,
+        -3.5
+      ],
+      "z": [
+        -4.0,
+        4.0
+      ]
+    }
+  },
+  "holds": 5,
+  "sources": [
+    {
+      "path": "C:\\Users\\zacha\\Documents\\Tacview\\Tacview-20260930-235524-DCS-DCS-AI-Refueling-Shadow-20261001-v2.zip.acmi",
+      "sha256": "eba9a44e44eff067adc657c0e4da71602d06346be56f62591beb3bfdb1e27983",
+      "holds": 2,
+      "hold_spans_s": [
+        [
+          43.31,
+          60.12
+        ],
+        [
+          153.73,
+          172.69
+        ]
+      ],
+      "tankers": {
+        "4801": "- Arco Tanker"
+      },
+      "ai_receivers": [
+        "4a01",
+        "4b01"
+      ]
+    },
+    {
+      "path": "C:\\Users\\zacha\\Documents\\Tacview\\Tacview-20261001-200526-DCS-DCS-AI-Refueling-Shadow-20261001-v3.zip.acmi",
+      "sha256": "bd1af6619e4cbee7add96cae541ec75dbf99f4e2e3ef22eb5866695fa1033fee",
+      "holds": 2,
+      "hold_spans_s": [
+        [
+          43.39,
+          60.19
+        ],
+        [
+          153.57,
+          172.54
+        ]
+      ],
+      "tankers": {
+        "4801": "- Arco Tanker"
+      },
+      "ai_receivers": [
+        "4a01",
+        "4b01"
+      ]
+    },
+    {
+      "path": "C:\\Users\\zacha\\Documents\\Tacview\\Tacview-20261001-201948-DCS-DCS-AI-Refueling-Shadow-20261001-v3.zip.acmi",
+      "sha256": "00ad887b5226573ddc6d85b05cfdb38d6a0bbc2e8f674a525ff44d2132b8e325",
+      "holds": 1,
+      "hold_spans_s": [
+        [
+          43.31,
+          60.12
+        ]
+      ],
+      "tankers": {
+        "4801": "- Arco Tanker"
+      },
+      "ai_receivers": [
+        "4a01"
+      ]
+    }
+  ],
+  "accepted": true,
+  "longest_contact_s": 18.97,
+  "steady_samples": 343,
+  "axes_m": {
+    "x": {
+      "median": -23.66169866191539,
+      "p10": -23.676803466781454,
+      "p90": -23.628866620130534,
+      "minimum": -23.779305065270226,
+      "maximum": -23.62769065982184
+    },
+    "y": {
+      "median": -8.19904632262438,
+      "p10": -8.209828497114877,
+      "p90": -8.159397366687724,
+      "minimum": -8.231607621285562,
+      "maximum": -8.157729515702254
+    },
+    "z": {
+      "median": -0.002633131951468748,
+      "p10": -0.010751979590600102,
+      "p90": -0.00014813036714387266,
+      "minimum": -0.01364438497144338,
+      "maximum": 0.005580447756107665
+    }
+  },
+  "contact_m": {
+    "x": -23.66169866191539,
+    "y": -8.19904632262438,
+    "z": -0.002633131951468748
+  },
+  "criteria": {
+    "bounds_m": {
+      "x": [
+        -45.0,
+        -12.0
+      ],
+      "y": [
+        -16.0,
+        -3.5
+      ],
+      "z": [
+        -4.0,
+        4.0
+      ]
+    },
+    "min_steady_samples": 40,
+    "min_interval_s": 2.0,
+    "settle_s": 0.5,
+    "max_steady_speed_mps": 1.0,
+    "max_spread_m": 3.0
+  },
+  "reasons": [],
+  "note": "Unit-origin offset in the tanker frame (forward, up, right); valid only for this aircraft pair and loadout.",
+  "max_hold_disagreement_m": 0.034
+}

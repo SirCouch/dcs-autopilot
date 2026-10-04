@@ -132,12 +132,13 @@ already follow this pattern.
   - List every tanker in the mission at any distance, with type, callsign,
     frequency, altitude, speed and track.
   - Drop the requirement to type an exact unit name.
-- [ ] **Per-tanker-type station table** in the repository, with provenance:
+- [x] **Per-tanker-type station table** in the repository, with provenance
+  (`refueling_stations.py`, `calibrations/kc135-f16c50-contact.json`):
   - KC-135 boom stations and calibrated contact (−23.66, −8.20, 0) m, moved out
     of the gitignored `logs/`.
   - Drogue tankers are reported as incompatible with the F-16, not attempted.
   - Replace the scattered `"KC-135"` and `F-16C_50` literals with this table.
-- [ ] **MCP parity.** `prepare_refueling_profile` gains calibration, trim, fuel
+- [x] **MCP parity.** `prepare_refueling_profile` gains calibration, trim, fuel
   target and turn-rate parameters. Trim defaults to learning.
 - [x] **Fix the fuel target.** An absolute target counts only if it is still ahead
   at contact; otherwise the jet fills until flow stops. `target_fuel_fraction` 0.85 of internal fuel

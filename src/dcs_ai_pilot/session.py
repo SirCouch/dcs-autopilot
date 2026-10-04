@@ -47,6 +47,7 @@ from .refueling_control import RefuelingConfig
 from .refueling_feed import RefuelingFeed
 from .refueling_profile import RefuelingProfile
 from .refueling_setup import RefuelingSetupClient
+from .refueling_stations import station_for
 from .runway_suitability import choose_traffic_side, isa_density_ratio
 from .safety import SafetyGate
 from .theater import detect_theater_map
@@ -403,18 +404,26 @@ class FlightSession:
     ) -> dict[str, Any]:
         """Prepare a disarmed experimental profile and tail only new DCS frames.
 
-        ``contact_m`` must come from an accepted contact calibration; the
-        default is the synthetic station. RefuelingConfig validates both.
+        Stations come from the tanker type's table (refueling_stations), whose
+        contact is an accepted calibration. ``contact_m`` overrides it and must
+        also come from an accepted calibration. RefuelingConfig validates both.
         """
         with self._lock:
             if not self._running or self._armed:
                 raise FlightSessionError("a running disarmed flight session is required")
             if self._landing_profile is not None or self._recovery_profile is not None:
                 raise FlightSessionError("cancel landing/recovery before preparing refueling")
+            try:
+                station = station_for(RefuelingConfig().tanker_type)
+            except ValueError as exc:
+                raise FlightSessionError(str(exc)) from exc
             config = RefuelingConfig(precontact_only=precontact_only,
                                      await_ready_precontact=radio_mission is not None,
                                      max_tanker_angular_rate_rps=max_tanker_angular_rate_rps,
-                                     target_fuel_gain=target_fuel_gain)
+                                     target_fuel_gain=target_fuel_gain,
+                                     precontact_m=station.precontact_m,
+                                     contact_m=station.contact_m,
+                                     separation_m=station.separation_m)
             if contact_m is not None:
                 config = replace(config, contact_m=contact_m)
             if target_fuel_fraction is not None:

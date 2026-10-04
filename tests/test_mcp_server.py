@@ -151,7 +151,13 @@ class MCPServerTests(unittest.TestCase):
         self.assertFalse(mcp_server.prepare_refueling_profile("Arco")["armed"])
         self.assertEqual(self.session.calls[-1], ("prepare_refueling", "Arco", "", {
             "precontact_only": True, "maximum_duration_s": 10, "radio_mission": None,
+            "contact_m": None, "target_fuel_gain": None, "target_fuel_fraction": None,
+            "throttle_trim": None, "max_tanker_angular_rate_rps": .035,
         }))
+        self.assertFalse(mcp_server.prepare_refueling_profile(
+            "Arco", target_fuel_gain=.1, throttle_trim=.48)["armed"])
+        self.assertEqual(self.session.calls[-1][-1]["target_fuel_gain"], .1)
+        self.assertEqual(self.session.calls[-1][-1]["throttle_trim"], .48)
         self.assertFalse(mcp_server.prepare_refueling_profile(
             "Arco", radio_mission="offline.miz")["armed"])
         self.assertEqual(self.session.calls[-1][-1]["radio_mission"], "offline.miz")
