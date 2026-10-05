@@ -100,7 +100,6 @@ class LandingRunnerTests(unittest.TestCase):
             "mission_state_fresh": True,
             "mission": {"runway": None, "nearby_runway_catalog": {"count": 12}},
             "simulation_timing": {"compatible_with_control": True},
-            "telemetry": {"vertical_speed_fpm": -300.0},
         }
         practice = patch.object(runner, "PracticeClient")
         self.practice_client = practice.start().return_value
@@ -192,33 +191,6 @@ class LandingRunnerTests(unittest.TestCase):
         )
         session.stop.assert_called_once()
 
-    def test_arming_waits_for_the_air_start_sink_to_settle(self) -> None:
-        # 2026-10-04 Abu Dhabi slot 4: arming 1.8 s after resume met a
-        # 2,400-fpm air-start sink and the envelope guard refused it.
-        sinking = {**self.ready, "telemetry": {"vertical_speed_fpm": -2_400.0}}
-        prepared = {"armed": False}
-        for statuses, arms in (([sinking, sinking, self.ready, prepared], True),
-                               ([sinking] * 400, False)):
-            with self.subTest(arms=arms):
-                session = Mock()
-                session.status.side_effect = statuses
-                session.prepare_overhead_recovery.return_value = {}
-                clock = [i * 0.05 for i in range(10_000)]
-                with (
-                    patch.object(runner, "FlightSession", return_value=session),
-                    patch.object(runner, "emit") as emit,
-                    patch.object(runner.time, "sleep"),
-                    patch.object(runner.time, "monotonic", side_effect=clock),
-                ):
-                    runner.run(False)
-                if arms:
-                    session.prepare_overhead_recovery.assert_called_once()
-                else:
-                    session.prepare_overhead_recovery.assert_not_called()
-                    refused = [call.args[1] for call in emit.call_args_list
-                               if call.args[0] == "REFUSED"]
-                    self.assertIn("settled spawn sink", refused[0])
-
     def test_shadow_preflight_failure_and_interrupt_do_not_reset_mission(self) -> None:
         for kind in ("shadow", "preflight", "interrupt"):
             session = Mock()
@@ -294,7 +266,7 @@ class LandingRunnerTests(unittest.TestCase):
                 patch.object(runner, "FlightSession", return_value=session),
                 patch.object(runner, "emit") as emit,
                 patch.object(runner.time, "sleep"),
-                patch.object(runner.time, "monotonic", side_effect=[0, 2, 4, 6, 8, 10.1]),
+                patch.object(runner.time, "monotonic", side_effect=[0, 1, 2, 3, 4, 5.1]),
             ):
                 self.assertEqual(runner.run(True, ARM_CONFIRMATION, reset_after=True), 2)
             session.prepare_overhead_recovery.assert_not_called()

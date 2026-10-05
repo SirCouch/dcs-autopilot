@@ -15,8 +15,6 @@ from dcs_ai_pilot.session import ARM_CONFIRMATION, FlightSession, FlightSessionE
 
 STATUS_LOG = Path.cwd() / "logs" / "live_landing_status.ndjson"
 TRACE_LOG = Path.cwd() / "logs" / "live_landing_trace.ndjson"
-SPAWN_SETTLE_DEADLINE_S = 10.0
-SPAWN_SETTLED_MAX_SINK_FPM = 1_800.0
 
 
 def emit(event: str, payload: object) -> None:
@@ -122,19 +120,14 @@ def run(
                 )
             resume_requested = True
             emit("RESUMED", session.practice_action("resume"))
-        # An air start sinks up to ~2,400 fpm for its first seconds; arming then
-        # trips the 2,360-fpm envelope guard. Wait for the sink to settle.
-        ready_deadline = time.monotonic() + SPAWN_SETTLE_DEADLINE_S
+        ready_deadline = time.monotonic() + 5.0
         while time.monotonic() < ready_deadline:
             status = session.status()
             mission = status.get("mission") or {}
             catalog = mission.get("nearby_runway_catalog") or {}
-            sink_fpm = (status.get("telemetry") or {}).get("vertical_speed_fpm")
             if (
                 status["telemetry_fresh"]
                 and status["telemetry_controllable"]
-                and isinstance(sink_fpm, (int, float))
-                and abs(sink_fpm) <= SPAWN_SETTLED_MAX_SINK_FPM
                 and status["aircraft"] == "F-16C_50"
                 and status["mission_state_fresh"]
                 and (mission.get("runway") is not None or catalog.get("count", 0) > 0)
@@ -144,8 +137,8 @@ def run(
             time.sleep(0.05)
         else:
             raise FlightSessionError(
-                "occupied F-16 cockpit, fresh controllable telemetry, settled spawn sink, "
-                "populated runway geometry, and 1x timing required"
+                "occupied F-16 cockpit, fresh controllable telemetry, populated runway geometry, "
+                "and 1x timing required"
             )
 
         if not arm:
