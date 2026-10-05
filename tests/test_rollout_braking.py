@@ -163,6 +163,36 @@ class RolloutBrakingTests(unittest.TestCase):
         self.assertEqual(speed, 0.0)
         self.assertLess(along, runway.length_m)
 
+    def test_short_runway_brakes_from_touchdown_speed(self) -> None:
+        """Lavan Island 11 is 2,510 m; live touchdowns were at 180-183 kt.
+
+        Coasting at the measured ~1 m/s^2 to the former 135-kt early-braking
+        cap uses about 1,880 m, leaving 350 m for a stop that needs about
+        960 m. The runway-length rule brakes as soon as the remaining runway
+        needs it; a long runway keeps braking late.
+        """
+
+        runway = replace(RUNWAY, length_m=2510.0)
+        profile = LandingProfileExecutor(runway)
+        speed = 180.0 / MPS_TO_KNOTS
+        along = 280.0
+        first_brake_kts = None
+        for sequence in range(1200):
+            command = profile.update(
+                ground_sample(sequence * 0.1, along, speed), ground_mission(), dt=0.1,
+            )
+            if command.wheel_brake and first_brake_kts is None:
+                first_brake_kts = speed * MPS_TO_KNOTS
+            next_speed = max(0.0, speed - (2.5 if command.wheel_brake else 1.0) * 0.1)
+            along += (speed + next_speed) * 0.05
+            speed = next_speed
+            if speed == 0.0:
+                break
+        self.assertIsNotNone(first_brake_kts)
+        self.assertGreater(first_brake_kts, 160.0)
+        self.assertEqual(speed, 0.0)
+        self.assertLess(along, runway.length_m)
+
     def test_plenty_of_runway_keeps_normal_braking_speed(self) -> None:
         profile = LandingProfileExecutor(RUNWAY)
         speed = 130.8 / MPS_TO_KNOTS

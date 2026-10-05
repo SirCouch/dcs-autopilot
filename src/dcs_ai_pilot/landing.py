@@ -159,7 +159,13 @@ ROLLOUT_GROUND_CAPTURE_AGL_FT = 10.0
 ROLLOUT_SETTLED_AGL_FT = 7.0
 ROLLOUT_RISING_RATE_MPS = 0.3
 ROLLOUT_BRAKE_GROUND_DWELL_S = 0.5
-ROLLOUT_EARLY_BRAKE_MAX_KTS = 135.0
+# Settled-ground braking may start at any touchdown speed, but only when the
+# remaining runway needs it, so a long runway still brakes late. The former
+# 135-kt cap left a 180-kt touchdown on a 2,510-m runway unable to stop,
+# while the long-landing check assumed braking from touchdown speed.
+ROLLOUT_EARLY_BRAKE_MAX_KTS = 190.0
+# Live 2026-10-04 Al Dhafra braking measured 3.34 m/s^2 from 134 kt to a stop
+# (1.10 m/s^2 coasting); the model keeps its conservative 2.5 m/s^2.
 ROLLOUT_BRAKE_DECEL_MPS2 = 2.5
 ROLLOUT_BRAKE_RESERVE_M = 200.0
 ROLLOUT_BRAKE_RESPONSE_S = 1.0
@@ -461,11 +467,13 @@ class LandingProfileExecutor:
                     f"{abs(FINAL_TURN_RECOVERY_SINK_FPM):.0f} fpm"
                 ),
                 "rollout_braking": (
-                    "normally brake below 95 kt; up to 135 kt, require 0.5 seconds "
-                    "of settled ground telemetry and brake when the conservative "
-                    "2.5 m/s2 stopping estimate plus response and 200 m reserve "
-                    "reaches the remaining runway; release aerobrake pitch and "
-                    "hold wheel braking while ground contact remains valid"
+                    "normally brake below 95 kt; up to "
+                    f"{ROLLOUT_EARLY_BRAKE_MAX_KTS:.0f} kt, require 0.5 seconds "
+                    "of settled ground telemetry and brake when the "
+                    f"{ROLLOUT_BRAKE_DECEL_MPS2:.1f} m/s2 stopping estimate plus "
+                    "response and 200 m reserve reaches the remaining runway; "
+                    "release aerobrake pitch and hold wheel braking while ground "
+                    "contact remains valid"
                 ),
                 "flare_control": (
                     "continuous sink schedule toward 0.8 m/s at gear contact, "
