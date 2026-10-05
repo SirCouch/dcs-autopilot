@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from dcs_ai_pilot.landing import stopping_distance_m, touchdown_aimpoint_ft  # noqa: E402
 
 
 def _get(mapping: object, *path: str) -> object:
@@ -58,6 +62,7 @@ def sample(record: dict) -> dict:
         "go_around": pattern.get("go_around_reason") or guidance.get("go_around_reason"),
         "disarm": payload.get("last_disarm_reason"),
         "error": payload.get("last_error"),
+        "runway_length_m": _get(relative, "runway", "length_m"),
     }
 
 
@@ -88,18 +93,37 @@ def main() -> None:
                   + (f" error: {s['error']}" if s["error"] else ""))
             previous = key
         stage = s["stage"]
+        # STATUS lines are 1 s apart (about 170 m at break speed).
+        if stage == "BREAK_ENTRY" and "break_entry_along_m" not in facts:
+            facts["break_entry_along_m"] = s["along_m"]
         if stage == "BREAK" and "break_along_m" not in facts:
             facts["break_along_m"] = s["along_m"]
         if stage == "TOUCHDOWN" and "touchdown_along_m" not in facts:
             facts["touchdown_along_m"] = s["along_m"]
             facts["touchdown_ias_kts"] = s["ias_kts"]
+        if isinstance(s["runway_length_m"], (int, float)) and "runway_length_m" not in facts:
+            length = s["runway_length_m"]
+            facts["runway_length_m"] = length
+            facts["planned_break_start_m"] = min(1200.0, 0.35 * length)
+            facts["planned_touchdown_aimpoint_m"] = touchdown_aimpoint_ft(length) * 0.3048
         if s["wheel_brake"] and "first_brake_gs_kts" not in facts:
             facts["first_brake_gs_kts"] = s["ground_speed_kts"]
             facts["first_brake_along_m"] = s["along_m"]
+            if isinstance(s["ground_speed_kts"], (int, float)) and isinstance(
+                s["along_m"], (int, float)
+            ):
+                facts["first_brake_stopping_distance_m"] = stopping_distance_m(
+                    s["ground_speed_kts"] / 1.9438444924406
+                )
+                if "runway_length_m" in facts:
+                    facts["first_brake_remaining_m"] = facts["runway_length_m"] - s["along_m"]
         if stage in {"ROLLOUT", "STOPPED"}:
             facts["last_rollout_along_m"] = s["along_m"]
             facts["last_rollout_gs_kts"] = s["ground_speed_kts"]
-    print("facts:", json.dumps(facts))
+    if "last_rollout_along_m" in facts and "runway_length_m" in facts:
+        facts["stop_margin_m"] = facts["runway_length_m"] - facts["last_rollout_along_m"]
+    print("facts:", json.dumps({k: round(v, 1) if isinstance(v, float) else v
+                                 for k, v in facts.items()}))
 
 
 if __name__ == "__main__":

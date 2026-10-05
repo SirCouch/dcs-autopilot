@@ -183,6 +183,29 @@ class RunwayRecoveryTests(unittest.TestCase):
                 self.assertTrue(command.wheel_brake)
                 self.assertIsNone(executor.landing.go_around_reason)
 
+    def test_debrief_handoff_accepts_rollout_on_a_humped_runway(self) -> None:
+        """Abu Dhabi Intl 13 (2026-10-04): the line between the surveyed ends
+        (10.7 m and 28.0 m) sat 23 ft under the wheels at 2,108 m, so the
+        trainer's DEBRIEF clear-out disarmed a 109-kt rollout."""
+
+        runway = replace(RUNWAY, length_m=3031.6, threshold_y_m=10.7, end_y_m=28.0)
+        executor = RunwayRecoveryExecutor(
+            runway, cruise_altitude_ft=1500,
+            runway_source="F16LT_API", selection_basis="humped runway regression",
+        )
+        along = 2108.0
+        sample = ground_sample(speed_kts=126.0, along_m=along)
+        on_pavement = replace(sample, position_m=Vec3(
+            sample.position_m.x, 28.0 + 6.1 * 0.3048, sample.position_m.z,
+        ))
+        self.assertTrue(executor._ground_rollout_sample(on_pavement))
+        # Radar AGL that places the ground outside the runway's surveyed
+        # elevation range still has to agree with the surveyed line.
+        floating = replace(on_pavement, position_m=Vec3(
+            sample.position_m.x, 40.0 + 6.1 * 0.3048, sample.position_m.z,
+        ))
+        self.assertFalse(executor._ground_rollout_sample(floating))
+
     def test_ground_debrief_handoff_keeps_mission_and_contact_faults(self) -> None:
         sample, mission = ground_sample(), ground_mission("SEARCH")
         wrong_catalog = mission.fields["nearby_runway_1"].split(",")

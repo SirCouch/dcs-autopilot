@@ -25,6 +25,7 @@ from .mission import (
     Runway,
     RunwayCatalogEntry,
     RunwaySituation,
+    runway_contact_height_m,
     runway_geometry,
     runway_situation,
 )
@@ -488,12 +489,11 @@ class RunwayRecoveryExecutor:
         ):
             return False
         geometry = runway_geometry(self.runway, telemetry)
-        height_m = (
-            telemetry.position_m.y - self.runway.surface_elevation_m(geometry.along_m)
-        )
+        height_m = runway_contact_height_m(self.runway, telemetry, geometry.along_m)
         return bool(
             0.0 <= geometry.along_m <= self.runway.length_m
             and abs(geometry.lateral_m) <= self.runway.width_m / 2.0
+            and height_m is not None
             and 0.0 <= height_m <= 10.0 * FEET_TO_METERS
         )
 

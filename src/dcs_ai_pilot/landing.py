@@ -45,6 +45,7 @@ from .mission import (
     RunwayGeometry,
     RunwaySituation,
     gate_height_ft,
+    runway_contact_height_m,
     runway_geometry,
     runway_situation,
 )
@@ -2052,14 +2053,13 @@ class LandingProfileExecutor:
 
     def _settled_rollout_ground(self, telemetry: Telemetry, geometry: RunwayGeometry) -> bool:
         """Require a level, occupied-gear ground sample for earlier braking."""
+        contact_height_m = runway_contact_height_m(self.runway, telemetry, geometry.along_m)
         return (
             telemetry.gear_down is True
             and telemetry.agl_m is not None
             and 0.0 <= telemetry.agl_m <= ROLLOUT_SETTLED_AGL_FT * FEET_TO_METERS
-            and telemetry.position_m is not None
-            and 0.0 <= telemetry.position_m.y
-            - self.runway.surface_elevation_m(geometry.along_m)
-            <= ROLLOUT_SETTLED_AGL_FT * FEET_TO_METERS
+            and contact_height_m is not None
+            and 0.0 <= contact_height_m <= ROLLOUT_SETTLED_AGL_FT * FEET_TO_METERS
             and telemetry.vertical_speed_mps is not None
             and abs(telemetry.vertical_speed_mps) <= 0.3
             and telemetry.pitch_rad is not None

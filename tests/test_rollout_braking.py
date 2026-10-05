@@ -74,8 +74,12 @@ class RolloutBrakingTests(unittest.TestCase):
                 self.assertGreater(runway.length_m - along, 150.0)
 
     def test_slope_does_not_mask_a_clearance_error(self) -> None:
+        # Radar AGL is the contact measurement: the surveyed line need not
+        # follow DCS pavement (Abu Dhabi 13 sat 17 m off it on 2026-10-04).
+        # A position that puts the radar-measured ground outside the runway's
+        # surveyed elevation range (16.0-21.8 m, +/-2 m) must still not brake.
         runway = replace(RUNWAY, end_y_m=21.8)
-        for clearance_m in (-0.2, 4.0):
+        for clearance_m in (-4.5, 6.0):
             profile = LandingProfileExecutor(runway)
             for sequence in range(12):
                 sample = ground_sample(sequence * 0.1, 2400, 130.8 / MPS_TO_KNOTS)
@@ -122,6 +126,42 @@ class RolloutBrakingTests(unittest.TestCase):
             speed = max(0.0, speed - (2.5 if speed * MPS_TO_KNOTS <= 95 else 0.7) * 0.1)
             remaining -= speed * 0.1
         self.assertGreater(speed * MPS_TO_KNOTS, 95.0)
+
+    def test_humped_runway_rollout_stops_with_early_braking(self) -> None:
+        """Abu Dhabi Intl 13, 2026-10-04: surveyed ends 10.7 m and 28.0 m.
+
+        The pavement rises about 17 m in its first 450 m and is then flat, so
+        the straight line between the ends sat 14-59 ft under the wheels and
+        early braking never armed. Coasting at the recorded ~1 m/s^2 from
+        917 m / 158 kt to the 95-kt trigger uses about 3,030 m of 3,032.
+        """
+
+        runway = replace(RUNWAY, length_m=3031.6, threshold_y_m=10.7, end_y_m=28.0)
+
+        def ground_m(along: float) -> float:
+            return 10.7 + 17.3 * min(1.0, max(0.0, along) / 450.0)
+
+        profile = LandingProfileExecutor(runway)
+        speed = 158.0 / MPS_TO_KNOTS
+        along = 917.0
+        first_brake_kts = None
+        for sequence in range(1200):
+            sample = replace(
+                ground_sample(sequence * 0.1, along, speed),
+                position_m=Vec3(along, ground_m(along) + 6.1 * 0.3048, 0.0),
+            )
+            command = profile.update(sample, ground_mission(), dt=0.1)
+            if command.wheel_brake and first_brake_kts is None:
+                first_brake_kts = sample.ground_speed_kts
+            next_speed = max(0.0, speed - (2.5 if command.wheel_brake else 1.0) * 0.1)
+            along += (speed + next_speed) * 0.05
+            speed = next_speed
+            if speed == 0.0:
+                break
+        self.assertIsNotNone(first_brake_kts)
+        self.assertGreater(first_brake_kts, 95.0)
+        self.assertEqual(speed, 0.0)
+        self.assertLess(along, runway.length_m)
 
     def test_plenty_of_runway_keeps_normal_braking_speed(self) -> None:
         profile = LandingProfileExecutor(RUNWAY)

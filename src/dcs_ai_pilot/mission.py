@@ -695,6 +695,39 @@ def height_above_runway_m(runway: Runway, telemetry: Telemetry) -> float | None:
     return telemetry.position_m.y - runway.surface_elevation_m(along)
 
 
+RUNWAY_CONTACT_ELEVATION_TOLERANCE_M = 2.0
+
+
+def runway_contact_height_m(
+    runway: Runway, telemetry: Telemetry, along_m: float,
+) -> float | None:
+    """Height of the aircraft reference above the pavement beneath it.
+
+    The surveyed ends give a straight line, but DCS pavement need not follow
+    it. Abu Dhabi Intl 13 rises about 15 m in its first 400 m and is then
+    flat (2026-10-04): mid-runway the line sat 14-59 ft below the wheels, so
+    a rolling jet never counted as settled. When radar AGL puts the ground
+    inside the runway's surveyed elevation range, that measured ground is the
+    pavement. Otherwise the line still cross-checks radar AGL.
+    """
+
+    if telemetry.position_m is None:
+        return None
+    modeled = telemetry.position_m.y - runway.surface_elevation_m(along_m)
+    if telemetry.agl_m is None:
+        return modeled
+    ground_m = telemetry.position_m.y - telemetry.agl_m
+    low_m = min(runway.threshold_y_m, runway.departure_end_y_m)
+    high_m = max(runway.threshold_y_m, runway.departure_end_y_m)
+    if (
+        low_m - RUNWAY_CONTACT_ELEVATION_TOLERANCE_M
+        <= ground_m
+        <= high_m + RUNWAY_CONTACT_ELEVATION_TOLERANCE_M
+    ):
+        return telemetry.agl_m
+    return modeled
+
+
 def gate_height_ft(runway: Runway, telemetry: Telemetry) -> float | None:
     """Field-relative gate height in feet, radar AGL only if position is missing."""
 
