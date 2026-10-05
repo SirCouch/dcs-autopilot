@@ -37,7 +37,9 @@ def rows(path: Path) -> list[dict]:
 
 
 def sample(record: dict) -> dict:
-    payload = record.get("payload") or {}
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        payload = {}
     telemetry = payload.get("telemetry") or {}
     recovery = payload.get("overhead_recovery") or {}
     guidance = recovery.get("guidance") or {}
