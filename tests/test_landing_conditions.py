@@ -6,8 +6,8 @@ import math
 import unittest
 from dataclasses import replace
 
-from dcs_ai_pilot.landing import LandingProfileExecutor
-from dcs_ai_pilot.mission import MissionState, Runway
+from dcs_ai_pilot.landing import LandingProfileExecutor, stopping_distance_m
+from dcs_ai_pilot.mission import MissionState, Runway, runway_geometry
 from dcs_ai_pilot.models import MPS_TO_KNOTS, StoreItem, Telemetry, Vec3
 
 RUNWAY = Runway(
@@ -121,7 +121,32 @@ class LoadTests(unittest.TestCase):
         self.assertLess(airframe["braking_decel_mps2"], 2.5)
 
 
+class RunwaySlopeTests(unittest.TestCase):
+    def test_uphill_shortens_and_downhill_lengthens_the_stop(self) -> None:
+        level = stopping_distance_m(70.0)
+        self.assertLess(stopping_distance_m(70.0, slope_percent=1.0), level)
+        self.assertGreater(stopping_distance_m(70.0, slope_percent=-1.0), level)
+
+
 class WindTests(unittest.TestCase):
+    def test_downwind_leg_crabs_into_a_crosswind(self) -> None:
+        # Runway 36, left traffic: the downwind leg heads 180 and air moving
+        # east blows across it from the west.
+        profile = LandingProfileExecutor(RUNWAY)
+        sample = flying(along_m=1_000.0, agl_ft=1_500.0, heading_deg=180.0, track_deg=180.0,
+                        speed_kts=210.0)
+        for step in range(20):
+            profile.airframe.update(replace(sample, model_time=1.0 + step * 0.05,
+                                            wind_mps=Vec3(0.0, 0.0, 8.0)))
+        geometry = runway_geometry(RUNWAY, sample)
+        windy_heading = profile._downwind_capture_heading(geometry, sample)
+        calm_heading = profile._downwind_capture_heading(geometry)
+        # Air moving east pushes a southbound jet east: point the nose west
+        # (a heading above 180) to hold the track.
+        crab = (windy_heading - calm_heading + 180.0) % 360.0 - 180.0
+        self.assertAlmostEqual(crab, math.degrees(math.asin(8.0 / (210.0 / MPS_TO_KNOTS))),
+                               delta=0.2)
+
     def test_gusts_raise_the_approach_speed_and_its_gate(self) -> None:
         def final_target(gusty: bool) -> tuple[float, float]:
             profile = LandingProfileExecutor(RUNWAY)

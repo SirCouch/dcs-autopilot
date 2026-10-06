@@ -193,6 +193,7 @@ def touchdown_aimpoint_ft(runway_length_m: float) -> float:
 
 def stopping_distance_m(
     ground_speed_mps: float, *, airborne: bool = False, mass_kg: float | None = None,
+    slope_percent: float = 0.0,
 ) -> float:
     """Pavement this controller needs to stop from ``ground_speed_mps``.
 
@@ -203,9 +204,11 @@ def stopping_distance_m(
 
     speed = max(0.0, ground_speed_mps)
     float_m = speed * LONG_LANDING_TOUCHDOWN_ALLOWANCE_S if airborne else 0.0
+    # Uphill (positive slope in the landing direction) helps; downhill hurts.
+    deceleration = max(1.0, braking_deceleration_mps2(mass_kg) + 9.80665 * slope_percent / 100.0)
     return (
         float_m
-        + speed * speed / (2.0 * braking_deceleration_mps2(mass_kg))
+        + speed * speed / (2.0 * deceleration)
         + speed * ROLLOUT_BRAKE_RESPONSE_S
         + ROLLOUT_BRAKE_RESERVE_M
     )
@@ -682,6 +685,7 @@ class LandingProfileExecutor:
                     else stopping_distance_m(
                         ground_speed_kts / MPS_TO_KNOTS, airborne=True,
                         mass_kg=self.airframe.gross_mass_kg,
+                        slope_percent=self.runway.slope_percent,
                     )
                 ),
             ))
@@ -755,7 +759,7 @@ class LandingProfileExecutor:
             if telemetry.ias_kts is not None and telemetry.ias_kts <= 280.0:
                 gear_down = True
         elif phase == "DOWNWIND":
-            heading = self._downwind_capture_heading(geometry)
+            heading = self._downwind_capture_heading(geometry, telemetry)
             speed = DOWNWIND_AIRSPEED_KTS
             current_heading = (
                 self.runway.reciprocal_deg
@@ -815,7 +819,7 @@ class LandingProfileExecutor:
                 # runway 2.8 nm away. Retain local downwind capture until the
                 # aircraft has actually established the overlay's pattern.
                 stage = "DOWNWIND_CAPTURE"
-                heading = self._downwind_capture_heading(geometry)
+                heading = self._downwind_capture_heading(geometry, telemetry)
                 speed = DOWNWIND_AIRSPEED_KTS
                 max_bank = DOWNWIND_CAPTURE_MAX_BANK_DEG
                 gear_down = True
@@ -1281,7 +1285,9 @@ class LandingProfileExecutor:
             bank_limit = min(bank_limit, FINAL_TURN_ENTRY_BANK_LIMIT_DEG)
         return bank_limit
 
-    def _downwind_capture_heading(self, geometry: RunwayGeometry) -> float:
+    def _downwind_capture_heading(
+        self, geometry: RunwayGeometry, telemetry: Telemetry | None = None,
+    ) -> float:
         target_lateral_m = self.side * DOWNWIND_SPACING_NM * NM_M
         lateral_error_m = target_lateral_m - geometry.lateral_m
         intercept = clamp(
@@ -1289,7 +1295,11 @@ class LandingProfileExecutor:
             -18.0,
             18.0,
         )
-        return (self.runway.reciprocal_deg + intercept) % 360.0
+        # Crab into a crosswind so the spacing holds without a standing offset.
+        correction = 0.0 if telemetry is None else self._wind_correction_deg(
+            telemetry, self.runway.reciprocal_deg,
+        )
+        return (self.runway.reciprocal_deg + intercept + correction) % 360.0
 
     def _downwind_capture_ready(
         self,
@@ -1449,7 +1459,9 @@ class LandingProfileExecutor:
             return clamp(observed_target, 135.0, qualified_upper)
         return clamp(self._human_final_speed.median, 135.0, qualified_upper)
 
-    def _wind_correction_deg(self, telemetry: Telemetry) -> float:
+    def _wind_correction_deg(
+        self, telemetry: Telemetry, course_deg: float | None = None,
+    ) -> float:
         """Crab angle that holds the runway track in the measured crosswind.
 
         Without it the heading loop takes the crab out and only a standing
@@ -1460,7 +1472,9 @@ class LandingProfileExecutor:
         airspeed = telemetry.tas_mps or telemetry.ias_mps
         if wind is None or not airspeed or airspeed < 30.0:
             return 0.0
-        _headwind, crosswind = wind.components_mps(self.runway.heading_deg)
+        _headwind, crosswind = wind.components_mps(
+            self.runway.heading_deg if course_deg is None else course_deg,
+        )
         return math.degrees(math.asin(clamp(crosswind / airspeed, -0.4, 0.4)))
 
     def _gust_increment_kts(self) -> float:
@@ -2226,7 +2240,10 @@ class LandingProfileExecutor:
         ):
             return False
         speed_mps = ground_speed / MPS_TO_KNOTS
-        required_m = stopping_distance_m(speed_mps, mass_kg=self.airframe.gross_mass_kg)
+        required_m = stopping_distance_m(
+            speed_mps, mass_kg=self.airframe.gross_mass_kg,
+            slope_percent=self.runway.slope_percent,
+        )
         # The 22:15 live pass ran out of pavement while coasting toward 95 kt.
         # Once a settled ground rollout needs brakes, keep them applied; a
         # shrinking stopping-distance estimate must not make them chatter.
