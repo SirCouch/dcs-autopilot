@@ -1,4 +1,4 @@
--- DCSAIPilotExport v2
+-- DCSAIPilotExport v3
 -- Ownship telemetry and guarded localhost-only axis-command bridge.
 
 DCSAIPilotExport = DCSAIPilotExport or {}
@@ -23,6 +23,8 @@ Bridge.wheelBrakeOffCommand = rawget(_G, "iCommandPlaneWheelBrakeOff") or 75
 Bridge.sequence = 0
 Bridge.lastSend_t = -1000
 Bridge.lastHeartbeat_t = -1000
+Bridge.payloadPeriod_s = 1.0
+Bridge.lastPayload_t = -1000
 Bridge.telemetryUdp = nil
 Bridge.commandUdp = nil
 Bridge.command = nil
@@ -182,6 +184,37 @@ local function vectorJson(value)
     )
 end
 
+local function fieldOf(value, key)
+    return type(value) == "table" and value[key] or nil
+end
+
+-- Stores change rarely; list them once a second, not in every 20-Hz packet.
+local function payloadJson(modelTime)
+    if modelTime >= Bridge.lastPayload_t and modelTime - Bridge.lastPayload_t < Bridge.payloadPeriod_s then
+        return nil
+    end
+    Bridge.lastPayload_t = modelTime
+    local payload = callValue(LoGetPayloadInfo)
+    local stations = fieldOf(payload, "Stations")
+    if type(stations) ~= "table" then
+        return "[]"
+    end
+    local items = {}
+    for index, station in ipairs(stations) do
+        local count = tonumber(fieldOf(station, "count")) or 0
+        local weapon = fieldOf(station, "weapon")
+        if count > 0 and type(weapon) == "table" then
+            local name = callValue(function()
+                return LoGetNameByType(weapon.level1, weapon.level2, weapon.level3, weapon.level4)
+            end)
+            items[#items + 1] = string.format(
+                '{"station":%d,"name":%s,"count":%s}', index, jsonString(name), jsonNumber(count)
+            )
+        end
+    end
+    return "[" .. table.concat(items, ",") .. "]"
+end
+
 local function controlAckJson()
     local release = ',"refueling_release":'
         .. (Bridge.refuelingRelease and jsonString(Bridge.refuelingRelease) or "null")
@@ -317,9 +350,17 @@ local function collectAndSend()
     local gearLeft = callValue(function()
         return LoGetAircraftDrawArgumentValue(5)
     end)
+    -- Load, air and configuration. Sideslip stays raw: AoA proved to be
+    -- degrees despite the reference, so its unit is checked live first.
+    local engine = callValue(LoGetEngineInfo)
+    local wind = callValue(LoGetVectorWindVelocity)
+    local pressure = callValue(LoGetBasicAtmospherePressure)
+    local sideslip = callValue(LoGetAngleOfSideSlip)
+    local mech = callValue(LoGetMechInfo)
+    local payload = payloadJson(modelTime)
 
     sendPacket(table.concat({
-        '{"source":"DCSAIPilot","kind":"telemetry","version":2',
+        '{"source":"DCSAIPilot","kind":"telemetry","version":3',
         ',"sequence":', tostring(Bridge.sequence),
         ',"model_time":', jsonNumber(modelTime),
         ',"aircraft":', jsonString(selfData.Name),
@@ -339,6 +380,16 @@ local function collectAndSend()
         ',"gear":{"nose":', jsonNumber(gearNose),
         ',"right":', jsonNumber(gearRight),
         ',"left":', jsonNumber(gearLeft), '}',
+        ',"fuel_kg":{"internal":', jsonNumber(fieldOf(engine, "fuel_internal")),
+        ',"external":', jsonNumber(fieldOf(engine, "fuel_external")), '}',
+        ',"wind_mps":', vectorJson(wind),
+        ',"pressure_mmhg":', jsonNumber(pressure),
+        ',"sideslip_raw":', jsonNumber(sideslip),
+        ',"mech":{"gear":', jsonNumber(fieldOf(fieldOf(mech, "gear"), "value")),
+        ',"flaps":', jsonNumber(fieldOf(fieldOf(mech, "flaps"), "value")),
+        ',"speedbrakes":', jsonNumber(fieldOf(fieldOf(mech, "speedbrakes"), "value")),
+        ',"wheelbrakes":', jsonNumber(fieldOf(fieldOf(mech, "wheelbrakes"), "value")), '}',
+        payload and (',"payload":' .. payload) or '',
         ',"refueling_disconnect_supported":',
             selfData.Name == "F-16C_50" and type(GetDevice) == "function" and "true" or "false",
         ',"control_ack":', controlAckJson(), '}',
@@ -682,6 +733,7 @@ local function startBridge()
     Bridge.lastModelTime = nil
     Bridge.lastSend_t = -1000
     Bridge.lastHeartbeat_t = -1000
+    Bridge.lastPayload_t = -1000
     ensureSockets()
     writeLog(
         log and log.INFO,

@@ -15,6 +15,9 @@ EXPORTER_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotExport.lua"
 MISSION_HOOK_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotMissionHook.lua"
 PRACTICE_HOOK_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotPracticeHook.lua"
 PRACTICE_HOOK_MARKER = b"DCSAIPilotPracticeHook v3"
+EXPORTER_MARKER = b"DCSAIPilotExport v3"
+# Earlier managed exporters remain recognised for upgrade and removal.
+EXPORTER_MARKERS = (b"DCSAIPilotExport v2", EXPORTER_MARKER)
 PRACTICE_HOOK_MARKERS = (
     b"DCSAIPilotPracticeHook v1", b"DCSAIPilotPracticeHook v2", PRACTICE_HOOK_MARKER,
 )
@@ -149,7 +152,7 @@ def install_variant(
 ) -> list[str]:
     source = exporter_source.read_bytes()
     hook_source = mission_hook_source.read_bytes()
-    if b"DCSAIPilotExport v2" not in source:
+    if EXPORTER_MARKER not in source:
         raise RuntimeError(f"unrecognized exporter source: {exporter_source}")
     if b"DCSAIPilotMissionHook v6" not in hook_source:
         raise RuntimeError(f"unrecognized mission hook source: {mission_hook_source}")
@@ -222,7 +225,7 @@ def uninstall_variant(variant: Path, *, dry_run: bool = False) -> list[str]:
             messages.append(f"no managed loader in {export_lua}")
     if destination.exists():
         content = destination.read_bytes()
-        if b"DCSAIPilotExport v2" not in content:
+        if not any(marker in content for marker in EXPORTER_MARKERS):
             messages.append(f"left unrecognized exporter untouched: {destination}")
         elif dry_run:
             messages.append(f"would remove {destination}")

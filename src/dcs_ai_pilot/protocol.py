@@ -8,11 +8,21 @@ from collections.abc import Mapping
 from typing import Any
 
 from .config import MAX_COMMAND_TTL_S
-from .models import REFUELING_RELEASE_OUTCOMES, AxisCommand, ControlAck, Telemetry, Vec3
+from .models import (
+    REFUELING_RELEASE_OUTCOMES,
+    AxisCommand,
+    ControlAck,
+    StoreItem,
+    Telemetry,
+    Vec3,
+)
 
 SOURCE = "DCSAIPilot"
 VERSION = 2
-SUPPORTED_TELEMETRY_VERSIONS = {1, VERSION}
+# v3 adds fuel, wind at the jet, static pressure, sideslip, mechanism state
+# and (once a second) the loaded stores. Command datagrams stay DCSAI/2.
+TELEMETRY_VERSION = 3
+SUPPORTED_TELEMETRY_VERSIONS = {1, VERSION, TELEMETRY_VERSION}
 
 
 class PacketError(ValueError):
@@ -59,6 +69,34 @@ def _optional_vec(value: Any, name: str) -> Vec3 | None:
         return Vec3.from_mapping(value, name)
     except (ValueError, OverflowError) as exc:
         raise PacketError(str(exc)) from exc
+
+
+def _optional_mapping(value: Any, name: str) -> Mapping[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise PacketError(f"{name} must be an object or null")
+    return value
+
+
+def _stores(value: Any) -> tuple[StoreItem, ...] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise PacketError("payload must be a list or null")
+    stores = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            raise PacketError("payload entries must be objects")
+        station = item.get("station")
+        name = item.get("name")
+        count = _optional_number(item.get("count"), "payload.count")
+        if isinstance(station, bool) or not isinstance(station, int) or station < 1:
+            raise PacketError("payload.station must be a positive integer")
+        if not isinstance(name, str) or count is None:
+            raise PacketError("payload entries need a name and a count")
+        stores.append(StoreItem(station=station, name=name, count=count))
+    return tuple(stores)
 
 
 def _control_ack(value: Any) -> ControlAck | None:
@@ -140,6 +178,8 @@ def parse_telemetry(datagram: bytes) -> Telemetry:
     if attitude is not None and not isinstance(attitude, Mapping):
         raise PacketError("attitude_rad must be an object or null")
     attitude = attitude or {}
+    fuel = _optional_mapping(payload.get("fuel_kg"), "fuel_kg")
+    mech = _optional_mapping(payload.get("mech"), "mech")
 
     return Telemetry(
         sequence=sequence,
@@ -175,6 +215,15 @@ def parse_telemetry(datagram: bytes) -> Telemetry:
         refueling_disconnect_supported=_optional_bool(
             payload.get("refueling_disconnect_supported"), "refueling_disconnect_supported"
         ),
+        fuel_internal_kg=_optional_number(fuel.get("internal"), "fuel_kg.internal"),
+        fuel_external_kg=_optional_number(fuel.get("external"), "fuel_kg.external"),
+        wind_mps=_optional_vec(payload.get("wind_mps"), "wind_mps"),
+        pressure_mmhg=_optional_number(payload.get("pressure_mmhg"), "pressure_mmhg"),
+        sideslip_raw=_optional_number(payload.get("sideslip_raw"), "sideslip_raw"),
+        flaps=_optional_number(mech.get("flaps"), "mech.flaps"),
+        speedbrakes=_optional_number(mech.get("speedbrakes"), "mech.speedbrakes"),
+        wheelbrakes=_optional_number(mech.get("wheelbrakes"), "mech.wheelbrakes"),
+        stores=_stores(payload.get("payload")),
     )
 
 

@@ -126,6 +126,69 @@ already follow this pattern.
   the arrival and go-around tracks uses `land.getHeight`, or the decoded
   terrain-class grids from the parent repository as context.
 
+## Phase 5: landing that accounts for elevation, wind and load (2026-10-05)
+
+User direction: runway length is only one factor. Field elevation, wind,
+airframe load and everything else the jet can sense must shape the landing.
+Use all onboard sensors and the DCS game files; PID laws absorb what the
+models miss. Each step is offline-tested before any live flight.
+
+Evidence gathered first (2026-10-05):
+- Telemetry today: position, attitude, ground velocity, body rates, g, IAS,
+  TAS, vertical speed, AoA, Mach, radar AGL, gear. Wind at the jet, fuel,
+  stores, pressure, sideslip and flap/speedbrake/wheel-brake state are not
+  exported. Threshold wind reaches runway choice only, never the control laws.
+- Weight: AoA/CAS estimate only. Runway choice always assumes 30,000 lb.
+- Density: ISA from field elevation only.
+- Landing throttle: proportional, fixed 0.35 trim.
+- Game files (`CoreMods\aircraft\F-16C\F-16C.lua`, `F-16C\FM\config.lua`,
+  `AircraftWeaponPack`, the F-16C guide): empty 9,026 kg, internal fuel
+  3,249 kg, max 19,187 kg; main brakes 8,500 N·m per wheel on a 0.352 m
+  radius, glide friction 0.55, anti-skid; on-speed AoA 11-13 degrees,
+  touchdown at 13 degrees maximum; crab to touchdown, then rudder to align.
+- Live braking measured 3.34 m/s^2 at light weight; brake torque, not
+  friction, limits it, so heavier jets stop slower.
+
+### 5.1 Sensors (export v3, offline then live)
+- [ ] Export fuel (`LoGetEngineInfo` internal/external kg), wind at the jet
+  (`LoGetVectorWindVelocity`), static pressure, sideslip, and
+  speedbrake/flaps/wheel-brake state (`LoGetMechInfo`).
+- [ ] Export stores once a second: per station, the store name
+  (`LoGetPayloadInfo` + `LoGetNameByType`) and count.
+- [ ] Parse into `Telemetry` (optional fields; v2 packets still accepted).
+
+### 5.2 State estimation (`airframe.py`, offline)
+- [ ] Gross weight = empty + fuel + stores + pylons, from game-file masses;
+  cross-check against the AoA/CAS/g aerodynamic estimate.
+- [ ] Air density from measured IAS/TAS; ISA from elevation only as fallback.
+- [ ] Wind at the jet: smoothed vector, runway-frame head/cross components,
+  gust amplitude over a sliding window.
+
+### 5.3 Control laws (offline, then live)
+- [ ] Approach speed: on-speed CAS for the measured weight and target AoA, plus
+  half the steady headwind and the full gust (capped); the stability gates
+  follow this reference.
+- [ ] Throttle: PI on IAS through `pid.PID`, integral as learned trim (replaces
+  the fixed 0.35 on final).
+- [ ] Crosswind: crab on final (judge track, not heading, in the stability
+  gates), rudder de-crab in the flare.
+- [ ] Rollout: braking deceleration from brake torque, weight and friction;
+  stopping distance from touchdown ground speed (wind and density included).
+- [ ] Runway choice and the long-landing rule use the same weight, density and
+  wind.
+
+### 5.4 Test matrix
+- [ ] Offline: weight (light, heavy with tanks), elevation (sea level,
+  1,500-1,750 m), wind (calm, 20-kt head, 15-kt cross, gusts, 5-kt tail)
+  across the approach and ground plants.
+- [ ] Live, each a supervised landing with the arming phrase:
+  - sea level, calm, light (baseline);
+  - high field (Kerman 1,751 m or Shiraz 1,487 m);
+  - headwind with gusts, and a crosswind;
+  - heavy: full internal fuel with external tanks and stores.
+  - Record touchdown speed and point, braking onset, stop margin, and the
+    weight, density and wind the controller used.
+
 ## Phase 3: portable refueling decisions
 
 - [x] **Tanker discovery tool** (read-only MCP `list_tankers`; refueling hook v6

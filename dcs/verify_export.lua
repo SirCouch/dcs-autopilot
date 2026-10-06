@@ -91,6 +91,27 @@ LoGetAngleOfAttack = function() return 2.86478897565 end
 LoGetMachNumber = function() return 0.45 end
 LoGetAltitudeAboveGroundLevel = function() return 2900 end
 LoGetAircraftDrawArgumentValue = function(_argument) return 0 end
+LoGetEngineInfo = function() return {fuel_internal = 2500.5, fuel_external = 1100} end
+LoGetVectorWindVelocity = function() return {x = -3, y = 0, z = 4} end
+LoGetBasicAtmospherePressure = function() return 760 end
+LoGetAngleOfSideSlip = function() return 0.5 end
+LoGetMechInfo = function()
+    return {
+        gear = {status = 1, value = 1}, flaps = {status = 1, value = 0.5},
+        speedbrakes = {status = 0, value = 0.25}, wheelbrakes = {status = 0, value = 0},
+    }
+end
+LoGetPayloadInfo = function()
+    return {Stations = {
+        {count = 1, weapon = {level1 = 4, level2 = 4, level3 = 7, level4 = 24}},
+        {count = 0, weapon = {level1 = 4, level2 = 4, level3 = 7, level4 = 24}},
+        {count = 1, weapon = {level1 = 1, level2 = 3, level3 = 43, level4 = 105}},
+    }}
+end
+LoGetNameByType = function(level1, _level2, _level3, level4)
+    if level1 == 4 and level4 == 24 then return "AIM-9M" end
+    return "Fuel tank 370 gal"
+end
 LoSetCommand = function(identifier, value)
     table.insert(commands, {identifier = identifier, value = value})
 end
@@ -106,7 +127,19 @@ assert(commandSocket, "command UDP socket was not bound")
 LuaExportAfterNextFrame()
 assert(#telemetryPackets == 1, "expected one telemetry packet")
 assert(string.find(telemetryPackets[1], '"source":"DCSAIPilot"', 1, true))
-assert(string.find(telemetryPackets[1], '"version":2', 1, true))
+assert(string.find(telemetryPackets[1], '"version":3', 1, true))
+assert(string.find(telemetryPackets[1], '"fuel_kg":{"internal":2500.5,"external":1100}', 1, true), telemetryPackets[1])
+assert(string.find(telemetryPackets[1], '"wind_mps":{"x":-3,"y":0,"z":4}', 1, true))
+assert(string.find(telemetryPackets[1], '"pressure_mmhg":760', 1, true))
+assert(string.find(telemetryPackets[1], '"sideslip_raw":0.5', 1, true))
+assert(string.find(
+    telemetryPackets[1], '"mech":{"gear":1,"flaps":0.5,"speedbrakes":0.25,"wheelbrakes":0}', 1, true
+), telemetryPackets[1])
+assert(string.find(
+    telemetryPackets[1],
+    '"payload":[{"station":1,"name":"AIM-9M","count":1},{"station":3,"name":"Fuel tank 370 gal","count":1}]',
+    1, true
+), telemetryPackets[1])
 assert(string.find(telemetryPackets[1], '"aircraft":"F-16C_50"', 1, true))
 assert(string.find(telemetryPackets[1], '"control_ack":{"active":false', 1, true))
 local aoaValue = tonumber(string.match(telemetryPackets[1], '"aoa_rad":([%+%-]?[%d%.eE]+)'))
@@ -128,6 +161,7 @@ assert(commands[6].identifier == 74, "wheel brake was not applied")
 modelTime = 10.05
 LuaExportAfterNextFrame()
 assert(#telemetryPackets == 2, "expected acknowledged telemetry packet")
+assert(not string.find(telemetryPackets[2], '"payload"', 1, true), "stores repeat at most once a second")
 assert(string.find(telemetryPackets[2], '"control_ack":{"active":true', 1, true))
 assert(string.find(telemetryPackets[2], '"session":"deadbeef"', 1, true))
 assert(string.find(telemetryPackets[2], '"sequence":1', 1, true))

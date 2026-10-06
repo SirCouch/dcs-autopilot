@@ -76,6 +76,15 @@ REFUELING_RELEASE_THROTTLE_FLOOR = 0.15
 
 
 @dataclass(frozen=True, slots=True)
+class StoreItem:
+    """One loaded station as DCS names it (export v3)."""
+
+    station: int
+    name: str
+    count: float
+
+
+@dataclass(frozen=True, slots=True)
 class Telemetry:
     sequence: int
     model_time: float
@@ -98,6 +107,32 @@ class Telemetry:
     gear_left: float | None = None
     control_ack: ControlAck | None = None
     refueling_disconnect_supported: bool = False
+    # Export v3: load, air and configuration. ``stores`` arrives once a second
+    # and is None on the packets in between, not "no stores".
+    fuel_internal_kg: float | None = None
+    fuel_external_kg: float | None = None
+    wind_mps: Vec3 | None = None
+    pressure_mmhg: float | None = None
+    sideslip_raw: float | None = None
+    flaps: float | None = None
+    speedbrakes: float | None = None
+    wheelbrakes: float | None = None
+    stores: tuple[StoreItem, ...] | None = None
+
+    @property
+    def fuel_kg(self) -> float | None:
+        if self.fuel_internal_kg is None:
+            return None
+        return self.fuel_internal_kg + max(0.0, self.fuel_external_kg or 0.0)
+
+    @property
+    def density_ratio(self) -> float | None:
+        """Measured sigma = (IAS / TAS)^2; CAS ~ IAS below Mach 0.5."""
+        if self.ias_mps is None or self.tas_mps is None:
+            return None
+        if self.ias_mps < 30.0 or self.tas_mps < 30.0 or (self.mach or 0.0) > 0.5:
+            return None
+        return (self.ias_mps / self.tas_mps) ** 2
 
     @property
     def occupied(self) -> bool:
@@ -163,6 +198,20 @@ class Telemetry:
             "mach": _rounded(self.mach, 3),
             "ground_speed_kts": _rounded(self.ground_speed_kts),
             "gear_down": self.gear_down,
+            "fuel_kg": _rounded(self.fuel_kg),
+            "wind_mps": None if self.wind_mps is None else {
+                "north": _rounded(self.wind_mps.x, 2), "east": _rounded(self.wind_mps.z, 2),
+                "up": _rounded(self.wind_mps.y, 2),
+            },
+            "density_ratio": _rounded(self.density_ratio, 4),
+            "pressure_mmhg": _rounded(self.pressure_mmhg, 2),
+            "sideslip_raw": _rounded(self.sideslip_raw, 4),
+            "load_factor_g": _rounded(
+                None if self.acceleration_g is None else self.acceleration_g.y, 3
+            ),
+            "speedbrakes": _rounded(self.speedbrakes, 2),
+            "flaps": _rounded(self.flaps, 2),
+            "wheelbrakes": _rounded(self.wheelbrakes, 2),
         }
 
 
