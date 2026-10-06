@@ -13,6 +13,7 @@ from pathlib import Path
 from threading import Event, RLock, Thread
 from typing import Any
 
+from .airframe import AirframeEstimator
 from .authority import dcs_ack_matches, encode_authority_packet
 from .config import RuntimeConfig
 from .control import FlightController
@@ -122,6 +123,8 @@ class FlightSession:
         self._bridge_release: dict[str, Any] | None = None
         self._latest: Telemetry | None = None
         self._latest_received_at = 0.0
+        # Load and air from every sample, for runway choice and the guards.
+        self._airframe = AirframeEstimator()
         self._latest_mission: MissionState | None = None
         self._latest_mission_received_at = 0.0
         self._last_mission_sequence = -1
@@ -341,6 +344,7 @@ class FlightSession:
                     east_m=telemetry.position_m.z,
                     airbase=airbase,
                     designator=runway_designator,
+                    weight_lb=self._airframe.weight_lb,
                 )
                 traffic_side, side_basis = choose_traffic_side(
                     selected, tuple(catalog), traffic_side
@@ -953,6 +957,7 @@ class FlightSession:
             return
         self._latest = candidate
         self._latest_received_at = received_at
+        self._airframe.update(candidate)
         self._last_packet_sequence = candidate.sequence
         self._observe_bridge_release_locked(candidate, received_at)
         self._observe_simulation_rate_locked(candidate, received_at)
@@ -1331,8 +1336,12 @@ class FlightSession:
         airborne_phase = phase not in {"TOUCHDOWN", "ROLLOUT"}
         # Both limits come from near-sea-level flying. Over a high field the
         # same indicated airspeed and flight path give a faster true sink, so
-        # scale them by the field's true-to-indicated airspeed ratio.
-        density_scale = 1.0 / math.sqrt(isa_density_ratio(max(0.0, profile_runway.threshold_y_m)))
+        # scale them by the true-to-indicated airspeed ratio: measured (IAS/TAS)
+        # when available, else ISA at the field's elevation.
+        density_ratio = self._airframe.density_ratio or isa_density_ratio(
+            max(0.0, profile_runway.threshold_y_m),
+        )
+        density_scale = 1.0 / math.sqrt(min(1.0, density_ratio))
         maximum_descent_mps = density_scale * (
             FINAL_TURN_MAX_DESCENT_MPS if phase == "FINAL_TURN" else DEFAULT_MAX_DESCENT_MPS
         )
@@ -1639,6 +1648,9 @@ class FlightSession:
             "dcs_control_acknowledged": ack_active,
             "aircraft": None if telemetry is None else telemetry.aircraft,
             "telemetry": None if telemetry is None else telemetry.planner_payload(),
+            "airframe": self._airframe.summary(
+                None if selected_runway is None else selected_runway.heading_deg,
+            ),
             "directive": effective_directive.as_dict(),
             "last_axes": {
                 "pitch": round(self._last_command.pitch, 3),

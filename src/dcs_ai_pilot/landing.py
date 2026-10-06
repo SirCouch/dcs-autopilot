@@ -6,6 +6,7 @@ import math
 import statistics
 from dataclasses import asdict, dataclass, replace
 
+from .airframe import AirframeEstimator, braking_deceleration_mps2
 from .control import ControllerConfig, FlightController
 from .f16lt import (
     AEROBRAKE_TARGET_PITCH_DEG,
@@ -50,6 +51,7 @@ from .mission import (
     runway_situation,
 )
 from .models import MPS_TO_KNOTS, AxisCommand, FlightDirective, Telemetry, clamp
+from .pid import PID, PIDGains
 from .safety import SafetyGate, TargetLimits
 
 # Generic overhead profile; the 93rd F16LT trainer is an optional enrichment.
@@ -189,14 +191,21 @@ def touchdown_aimpoint_ft(runway_length_m: float) -> float:
     )
 
 
-def stopping_distance_m(ground_speed_mps: float, *, airborne: bool = False) -> float:
-    """Pavement this controller needs to stop from ``ground_speed_mps``."""
+def stopping_distance_m(
+    ground_speed_mps: float, *, airborne: bool = False, mass_kg: float | None = None,
+) -> float:
+    """Pavement this controller needs to stop from ``ground_speed_mps``.
+
+    Ground speed already carries wind and air density. Braking is
+    brake-torque limited, so a heavier jet decelerates less
+    (``airframe.braking_deceleration_mps2``; 2.5 m/s^2 at 30,000 lb).
+    """
 
     speed = max(0.0, ground_speed_mps)
     float_m = speed * LONG_LANDING_TOUCHDOWN_ALLOWANCE_S if airborne else 0.0
     return (
         float_m
-        + speed * speed / (2.0 * ROLLOUT_BRAKE_DECEL_MPS2)
+        + speed * speed / (2.0 * braking_deceleration_mps2(mass_kg))
         + speed * ROLLOUT_BRAKE_RESPONSE_S
         + ROLLOUT_BRAKE_RESERVE_M
     )
@@ -210,6 +219,20 @@ FLARE_PITCH_SLEW_PER_S = 0.30
 FLARE_WINGS_LEVEL_START_AGL_FT = 20.0
 LANDING_THROTTLE_TRIM = 0.35
 LANDING_THROTTLE_SPEED_GAIN = 0.025
+# Final-approach throttle is PI: the integral learns the trim today's weight,
+# drag and air density need. It integrates only near the target so the
+# deceleration from pattern speed cannot wind it up, and only for a
+# weight-scheduled target: with unknown weight the AoA-adaptive target is
+# already the slow trim loop, and two integrators would chase each other.
+LANDING_THROTTLE_INTEGRAL_GAIN = 0.0025
+LANDING_THROTTLE_INTEGRAL_ZONE_KTS = 8.0
+# Approach speed adds half the measured gust amplitude, capped.
+FINAL_GUST_INCREMENT_FRACTION = 0.5
+FINAL_GUST_INCREMENT_MAX_KTS = 10.0
+# Flare: crab to the last moment, then rudder aligns the nose with the runway.
+FLARE_DECRAB_START_AGL_FT = 15.0
+FLARE_DECRAB_RUDDER_PER_DEG = 0.03
+FLARE_DECRAB_RUDDER_LIMIT = 0.35
 LANDING_HEADING_BANK_GAIN = 1.35
 
 
@@ -229,6 +252,7 @@ class LandingGuidance:
     landing_weight_source: str | None = None
     go_around_reason: str | None = None
     stabilized_reference_kts: float | None = None
+    airframe: dict[str, object] | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -251,6 +275,7 @@ class LandingGuidance:
             },
             "target_agl_ft": round(self.target_agl_ft),
             "go_around_reason": self.go_around_reason,
+            "airframe": self.airframe,
             "advisory_context": {
                 "policy_version": LANDING_POLICY_VERSION,
                 "profile": PROFILE_NAME,
@@ -296,6 +321,12 @@ class LandingProfileExecutor:
         self.side = -1.0 if traffic_side == "left" else 1.0
         self.human_reference = human_reference
         self.touchdown_aimpoint_ft = touchdown_aimpoint_ft(runway.length_m)
+        self.airframe = AirframeEstimator()
+        self._final_throttle_pid = PID(PIDGains(
+            kp=LANDING_THROTTLE_SPEED_GAIN, ki=LANDING_THROTTLE_INTEGRAL_GAIN,
+            output_min=0.0, output_max=0.85, integral_min=-0.35, integral_max=0.5,
+            derivative_filter_s=0.0,
+        ))
         self._human_final_speed = human_reference.metric("final_rollout_reference_kcas")
         human_turn_altitude = human_reference.metric("final_turn_altitude_ft").median
         self._final_turn_target_agl_ft = clamp(human_turn_altitude, 700.0, 900.0)
@@ -470,7 +501,8 @@ class LandingProfileExecutor:
                     "normally brake below 95 kt; up to "
                     f"{ROLLOUT_EARLY_BRAKE_MAX_KTS:.0f} kt, require 0.5 seconds "
                     "of settled ground telemetry and brake when the "
-                    f"{ROLLOUT_BRAKE_DECEL_MPS2:.1f} m/s2 stopping estimate plus "
+                    "weight-scaled stopping estimate (brake-torque limited; "
+                    f"{ROLLOUT_BRAKE_DECEL_MPS2:.1f} m/s2 at 30,000 lb) plus "
                     "response and 200 m reserve reaches the remaining runway; "
                     "release aerobrake pitch and hold wheel braking while ground "
                     "contact remains valid"
@@ -496,6 +528,8 @@ class LandingProfileExecutor:
 
     def reset(self) -> None:
         self.controller.reset()
+        self.airframe.reset()
+        self._final_throttle_pid.reset()
         self._break_committed = False
         self._break_peak_established = False
         self._break_bank_ceiling = None
@@ -541,6 +575,7 @@ class LandingProfileExecutor:
         *,
         dt: float,
     ) -> AxisCommand:
+        self.airframe.update(telemetry)
         self._observe_rollout_ground(telemetry, mission.phase)
         guidance = self.guidance(telemetry, mission)
         if guidance.control_stage in {"BREAK_ENTRY", "CLOSED_BREAK_ENTRY", "BREAK"}:
@@ -644,7 +679,10 @@ class LandingProfileExecutor:
                 ),
                 stopping_distance_m=(
                     None if ground_speed_kts is None
-                    else stopping_distance_m(ground_speed_kts / MPS_TO_KNOTS, airborne=True)
+                    else stopping_distance_m(
+                        ground_speed_kts / MPS_TO_KNOTS, airborne=True,
+                        mass_kg=self.airframe.gross_mass_kg,
+                    )
                 ),
             ))
             if decision is not None:
@@ -961,6 +999,13 @@ class LandingProfileExecutor:
             landing_weight_source=self._landing_weight_source,
             go_around_reason=self._go_around_reason,
             stabilized_reference_kts=self._last_guard_reference_kts,
+            airframe={
+                **self.airframe.summary(self.runway.heading_deg),
+                "gust_increment_kts": round(self._gust_increment_kts(), 1),
+                "final_throttle_trim": round(
+                    LANDING_THROTTLE_TRIM + self._final_throttle_pid.integral, 3,
+                ),
+            },
         )
 
     def _break_bank_limit(self, telemetry: Telemetry) -> float:
@@ -1268,7 +1313,16 @@ class LandingProfileExecutor:
         phase: str,
         geometry: RunwayGeometry,
     ) -> None:
-        """Adopt the grader estimate, or mirror its restricted local estimator."""
+        """Prefer measured fuel and stores; else the grader or local AoA estimate."""
+
+        sensed_weight = self.airframe.weight_lb
+        if (
+            sensed_weight is not None
+            and LANDING_WEIGHT_MINIMUM_LB <= sensed_weight <= LANDING_WEIGHT_MAXIMUM_LB
+        ):
+            self._landing_weight_lb = sensed_weight
+            self._landing_weight_source = "measured fuel and stores (export v3)"
+            return
 
         mission_weight = mission.number("landing_weight")
         if (
@@ -1391,7 +1445,24 @@ class LandingProfileExecutor:
             return clamp(observed_target, 135.0, qualified_upper)
         return clamp(self._human_final_speed.median, 135.0, qualified_upper)
 
+    def _gust_increment_kts(self) -> float:
+        wind = self.airframe.wind
+        if wind is None:
+            return 0.0
+        return clamp(
+            wind.gust_mps * MPS_TO_KNOTS * FINAL_GUST_INCREMENT_FRACTION,
+            0.0, FINAL_GUST_INCREMENT_MAX_KTS,
+        )
+
     def _final_approach_speed_target(self, telemetry: Telemetry, target_aoa_deg: float) -> float:
+        """On-speed approach target plus half the measured gust amplitude."""
+        return self._base_final_approach_speed_target(
+            telemetry, target_aoa_deg,
+        ) + self._gust_increment_kts()
+
+    def _base_final_approach_speed_target(
+        self, telemetry: Telemetry, target_aoa_deg: float,
+    ) -> float:
         """Remove excess turn energy without freezing a banked AoA estimate.
 
         This outer speed loop uses fresh model time, so repeated status reads
@@ -1482,11 +1553,23 @@ class LandingProfileExecutor:
         stabilized_reference = self._final_speed_kts
         if stabilized_reference is None:
             stabilized_reference = self._on_speed_target(telemetry, FINAL_TURN_AOA_DEG)
+        stabilized_reference += self._gust_increment_kts()
         self._last_guard_reference_kts = stabilized_reference
         heading_error = angle_diff(
             self.runway.heading_deg if telemetry.heading_deg is None else telemetry.heading_deg,
             self.runway.heading_deg,
         )
+        velocity = telemetry.velocity_mps
+        if (
+            phase in {"FINAL", "SHORT_FINAL"}
+            and velocity is not None
+            and math.hypot(velocity.x, velocity.z) >= 20.0
+        ):
+            # Wings level on final, a crosswind crab is correct flying; judge
+            # the track over the ground, not where the nose points.
+            heading_error = angle_diff(
+                math.degrees(math.atan2(velocity.z, velocity.x)), self.runway.heading_deg,
+            )
         return unstable_final_reason(
             phase=phase, agl_ft=agl_ft, along_m=geometry.along_m,
             lateral_m=geometry.lateral_m, runway_width_m=self.runway.width_m,
@@ -1938,11 +2021,15 @@ class LandingProfileExecutor:
         )
 
         ias_kts = telemetry.ias_kts or guidance.directive.airspeed_kts
-        requested_throttle = clamp(
-            LANDING_THROTTLE_TRIM
-            + (guidance.directive.airspeed_kts - ias_kts) * LANDING_THROTTLE_SPEED_GAIN,
-            0.0,
-            0.85,
+        speed_error_kts = guidance.directive.airspeed_kts - ias_kts
+        requested_throttle = self._final_throttle_pid.update(
+            speed_error_kts,
+            dt=max(dt, 1e-3),
+            feedforward=LANDING_THROTTLE_TRIM,
+            integrate=(
+                self._landing_weight_lb is not None
+                and abs(speed_error_kts) <= LANDING_THROTTLE_INTEGRAL_ZONE_KTS
+            ),
         )
         previous_pitch = (
             base.pitch if self._final_pitch_command is None else self._final_pitch_command
@@ -2050,10 +2137,19 @@ class LandingProfileExecutor:
             1.0,
         )
         roll = base.roll + (wings_level_roll - base.roll) * wings_level_progress
+        rudder = base.rudder
+        if agl_ft <= FLARE_DECRAB_START_AGL_FT and telemetry.heading_deg is not None:
+            # Crab to the last moment, then align the nose with the runway so
+            # the wheels touch down rolling along it.
+            crab_deg = angle_diff(self.runway.heading_deg, telemetry.heading_deg)
+            rudder = clamp(
+                crab_deg * FLARE_DECRAB_RUDDER_PER_DEG,
+                -FLARE_DECRAB_RUDDER_LIMIT, FLARE_DECRAB_RUDDER_LIMIT,
+            )
         return AxisCommand(
             pitch=pitch,
             roll=roll,
-            rudder=base.rudder,
+            rudder=rudder,
             throttle=min(base.throttle, 0.20),
             gear_down=True,
             wheel_brake=False,
@@ -2112,11 +2208,7 @@ class LandingProfileExecutor:
         ):
             return False
         speed_mps = ground_speed / MPS_TO_KNOTS
-        required_m = (
-            speed_mps * speed_mps / (2.0 * ROLLOUT_BRAKE_DECEL_MPS2)
-            + speed_mps * ROLLOUT_BRAKE_RESPONSE_S
-            + ROLLOUT_BRAKE_RESERVE_M
-        )
+        required_m = stopping_distance_m(speed_mps, mass_kg=self.airframe.gross_mass_kg)
         # The 22:15 live pass ran out of pavement while coasting toward 95 kt.
         # Once a settled ground rollout needs brakes, keep them applied; a
         # shrinking stopping-distance estimate must not make them chatter.

@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from .airframe import KG_TO_LB, braking_deceleration_mps2
 from .f16lt import (
     LANDING_WEIGHT_MAXIMUM_LB,
     LANDING_WEIGHT_MINIMUM_LB,
@@ -24,7 +25,6 @@ from .f16lt import (
     on_speed_cas_kts,
 )
 from .landing import (
-    ROLLOUT_BRAKE_DECEL_MPS2,
     ROLLOUT_BRAKE_RESERVE_M,
     ROLLOUT_BRAKE_RESPONSE_S,
 )
@@ -91,10 +91,12 @@ def landing_distance(entry: RunwayCatalogEntry, weight_lb: float | None = None) 
     headwind_kts = 0.0 if wind is None else wind[0]
     factored_kts = headwind_kts * (HEADWIND_CREDIT if headwind_kts > 0 else TAILWIND_PENALTY)
     ground_mps = max(1.0, tas_mps - factored_kts / MPS_TO_KNOTS)
-    # Uphill shortens the stop and downhill lengthens it.
+    # Brake torque limits a heavier jet; uphill shortens the stop and
+    # downhill lengthens it.
     braking = max(
         MINIMUM_BRAKING_MPS2,
-        ROLLOUT_BRAKE_DECEL_MPS2 + GRAVITY_MPS2 * runway.slope_percent / 100.0,
+        braking_deceleration_mps2(weight / KG_TO_LB)
+        + GRAVITY_MPS2 * runway.slope_percent / 100.0,
     )
     required = (
         TOUCHDOWN_ZONE_END_FT * FEET_TO_METERS

@@ -413,6 +413,36 @@ class LandingProfileTests(unittest.TestCase):
                 self.assertAlmostEqual(math.degrees(state.aoa_rad), 11.0, delta=0.6)
                 self.assertLess(peak_aoa, 14.0)
 
+    def test_measured_weight_final_holds_on_speed_with_learned_throttle_trim(self) -> None:
+        """Fuel and stores give the weight; PI throttle removes the offset.
+
+        A proportional-only throttle on a fixed target settles several knots
+        fast in this plant; the integral learns the trim the weight needs.
+        """
+
+        runway = replace(RUNWAY, threshold_y_m=0.0)
+        for on_speed_kts in (165.0, 185.0):
+            with self.subTest(on_speed_kts=on_speed_kts):
+                weight_lb = 20_000.0 * (on_speed_kts / 145.0) ** 2
+                fuel_kg = weight_lb / 2.2046226218 - 9_026.0
+                profile = LandingProfileExecutor(runway)
+                state = FinalApproachEnergySimState(on_speed_kts)
+                for sequence in range(1_200):
+                    sample = replace(
+                        state.telemetry(sequence), fuel_internal_kg=fuel_kg,
+                        fuel_external_kg=0.0, stores=(),
+                    )
+                    command = profile.update(sample, mission("FINAL"), dt=0.05)
+                    state.step(command, 0.05)
+                guidance = profile.last_guidance
+                self.assertEqual(
+                    guidance.landing_weight_source, "measured fuel and stores (export v3)",
+                )
+                self.assertAlmostEqual(guidance.landing_weight_lb, weight_lb, delta=1.0)
+                self.assertAlmostEqual(state.speed_mps * MPS_TO_KNOTS, on_speed_kts, delta=1.5)
+                self.assertAlmostEqual(math.degrees(state.aoa_rad), 11.0, delta=0.3)
+                self.assertNotEqual(guidance.airframe["final_throttle_trim"], 0.35)
+
     def test_final_speed_adaptation_ignores_banked_flare_and_repeated_samples(self) -> None:
         profile = LandingProfileExecutor(RUNWAY)
         sample = telemetry(
