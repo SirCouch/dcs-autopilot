@@ -196,6 +196,20 @@ Evidence gathered first (2026-10-05):
   - Record touchdown speed and point, braking onset, stop margin, and the
     weight, density and wind the controller used.
 
+### 5.5 Open: final-turn roll-out timing (right traffic, Abu Dhabi)
+- [ ] Two of three live Abu Dhabi patterns (right traffic) arrived at FINAL
+  11-15 degrees short of runway heading, overshot centerline 80-91 m, and
+  one went around at the 300-ft band. Root cause: the tangent bank plan and
+  the time-to-gate roll-out lead ignore each other once the jet runs late.
+- Tried offline (2026-10-05), all reverted: a capture-bank floor (any cap
+  trades overshoot for a >25-degree FINAL gate), a 2-width buffer (fragile
+  across +/-10 kt), and an anticipating law (bank that ends the turn,
+  roll-out included, on target) which captured cleanly but finished the
+  roll-out below the 300-ft band.
+- `TrackAwareTurnSimState` is more pessimistic than live (it fails the
+  current law at 205 kt, where live Al Dhafra landed), so fit a turn model
+  to live right-traffic turns before tuning further.
+
 ## Phase 3: portable refueling decisions
 
 - [x] **Tanker discovery tool** (read-only MCP `list_tankers`; refueling hook v6
