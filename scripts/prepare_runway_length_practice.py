@@ -1,11 +1,15 @@
-"""Copy the F-16 practice mission with slots moved onto other runways' initials.
+"""Copy the F-16 practice mission with slots moved, loads changed and weather set.
 
-For runway-length testing: each chosen client slot (by unitId) is placed 5.5 NM
-before a runway threshold on its extended centerline, on runway heading,
-517 m above the field: the same initial-style start as the original
-Al Dhafra slot. Runway geometry comes from the live DCS directory that mission
-hook v6 logs, never from a hand-typed table. The original mission is never
-edited. A JSON sidecar records the placements and hashes.
+For landing-condition testing:
+- ``--place``: a client slot (by unitId) starts 5.5 NM before a runway
+  threshold on its extended centerline, on runway heading, 517 m above the
+  field (the original Al Dhafra slot's start). Runway geometry comes from the
+  live DCS directory that mission hook v6 logs, never a hand-typed table.
+- ``--loadout``: a slot's internal fuel and pylon stores.
+- ``--wind`` / ``--temperature``: the mission weather. ``--wind`` takes the
+  mission file's own ``dir`` value; check the sign against the jet's measured
+  wind (export v3) before relying on it.
+The original mission is never edited. A JSON sidecar records every change.
 """
 
 from __future__ import annotations
@@ -32,12 +36,41 @@ LUA = r"""
 local scope = {}
 assert(loadfile(arg[1], "t", scope))()
 local mission = assert(scope.mission)
-local placements = {}
-for index = 3, #arg, 5 do
-    placements[tonumber(arg[index])] = {
-        x = tonumber(arg[index + 1]), y = tonumber(arg[index + 2]),
-        alt = tonumber(arg[index + 3]), heading = tonumber(arg[index + 4]),
-    }
+local config = assert(loadfile(arg[3], "t", {}))()
+local placements = config.placements
+local loadouts = config.loadouts
+local loaded = {}
+for _, side in pairs(mission.coalition or {}) do
+    for _, country in pairs(side.country or {}) do
+        for _, group in pairs((country.plane or {}).group or {}) do
+            for _, unit in pairs(group.units or {}) do
+                local load = loadouts[unit.unitId]
+                if load then
+                    assert(unit.type == "F-16C_50", "only F-16 slots may be reloaded")
+                    local payload = assert(unit.payload, "slot payload required")
+                    if load.fuel then payload.fuel = load.fuel end
+                    payload.pylons = payload.pylons or {}
+                    for pylon, clsid in pairs(load.pylons) do
+                        payload.pylons[pylon] = clsid ~= "" and {CLSID = clsid} or nil
+                    end
+                    loaded[#loaded + 1] = {unitId = unit.unitId, payload = payload}
+                end
+            end
+        end
+    end
+end
+local loadCount = 0
+for _ in pairs(loadouts) do loadCount = loadCount + 1 end
+assert(#loaded == loadCount, "every requested loadout slot must exist exactly once")
+if config.wind then
+    local wind = assert(mission.weather and mission.weather.wind, "mission wind required")
+    wind.atGround = {dir = config.wind.dir, speed = config.wind.ground}
+    wind.at2000 = {dir = config.wind.dir, speed = config.wind.at2000}
+    wind.at8000 = {dir = config.wind.dir, speed = config.wind.at8000}
+end
+if config.temperature then
+    mission.weather.season = mission.weather.season or {}
+    mission.weather.season.temperature = config.temperature
 end
 local moved = {}
 for _, side in pairs(mission.coalition or {}) do
@@ -93,7 +126,8 @@ assert(#moved == count, "every requested slot must exist exactly once")
 local output = assert(io.open(arg[2], "w"))
 output:write("mission = ", encode(mission, false), "\n")
 output:close()
-print(encode({moved = moved, theatre = mission.theatre, weather = mission.weather}, true))
+print(encode({moved = moved, loaded = loaded, theatre = mission.theatre,
+              weather = mission.weather}, true))
 """
 
 
@@ -121,8 +155,38 @@ def find_runway(catalog: tuple[RunwayCatalogEntry, ...], airbase: str, designato
     return matches[0]
 
 
+def lua_config(resolved: list[tuple[int, RunwayCatalogEntry, dict[str, float]]],
+               loadouts: dict[int, dict], wind: tuple[float, float] | None,
+               temperature: float | None) -> str:
+    """The edits as a Lua table, so the mission editor needs no JSON parser."""
+
+    lines = ["return {", "  placements = {"]
+    for unit_id, _entry, point in resolved:
+        lines.append(f"    [{unit_id}] = {{x = {point['x']!r}, y = {point['y']!r}, "
+                     f"alt = {point['alt']!r}, heading = {point['heading']!r}}},")
+    lines += ["  },", "  loadouts = {"]
+    for unit_id, load in loadouts.items():
+        pylons = ", ".join(
+            f"[{pylon}] = {json.dumps(clsid)}" for pylon, clsid in load["pylons"].items()
+        )
+        fuel = "nil" if load["fuel"] is None else repr(load["fuel"])
+        lines.append(f"    [{unit_id}] = {{fuel = {fuel}, pylons = {{{pylons}}}}},")
+    lines.append("  },")
+    if wind is not None:
+        direction, speed = wind
+        lines.append(f"  wind = {{dir = {direction!r}, ground = {speed!r}, "
+                     f"at2000 = {speed * 1.4!r}, at8000 = {speed * 2.0!r}}},")
+    if temperature is not None:
+        lines.append(f"  temperature = {temperature!r},")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
 def prepare(source: Path, output: Path, log: Path,
-            placements: list[tuple[int, str, str, float | None]]) -> dict:
+            placements: list[tuple[int, str, str, float | None]],
+            loadouts: dict[int, dict] | None = None,
+            wind: tuple[float, float] | None = None,
+            temperature: float | None = None) -> dict:
     if output.exists():
         raise ValueError(f"refusing to overwrite existing practice mission: {output}")
     logs = MissionLogSource([log])
@@ -140,15 +204,15 @@ def prepare(source: Path, output: Path, log: Path,
     source_bytes = source.read_bytes()
     with tempfile.TemporaryDirectory(prefix="dcs-runway-length-") as temporary:
         directory = Path(temporary)
-        original, modified, script = (directory / name for name in ("mission", "modified",
-                                                                    "prepare.lua"))
+        original, modified, script, config = (
+            directory / name for name in ("mission", "modified", "prepare.lua", "config.lua")
+        )
         script.write_text(LUA, encoding="utf-8")
+        config.write_text(lua_config(resolved, loadouts or {}, wind, temperature),
+                          encoding="utf-8")
         with zipfile.ZipFile(io.BytesIO(source_bytes)) as archive:
             original.write_bytes(archive.read("mission"))
-        arguments = [lua, str(script), str(original), str(modified)]
-        for unit_id, _, point in resolved:
-            arguments += [str(unit_id), repr(point["x"]), repr(point["y"]), repr(point["alt"]),
-                          repr(point["heading"])]
+        arguments = [lua, str(script), str(original), str(modified), str(config)]
         result = subprocess.run(arguments, text=True, capture_output=True, check=True)
         metadata = json.loads(result.stdout)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -182,10 +246,28 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--log", type=Path,
                         default=Path.home() / "Saved Games" / "DCS.openbeta" / "Logs" / "dcs.log")
-    parser.add_argument("--place", action="append", required=True,
+    parser.add_argument("--place", action="append", default=[],
                         metavar="UNIT_ID:AIRBASE:DESIGNATOR[:LENGTH_M]",
                         help="move a client slot onto a runway's initial; repeatable")
+    parser.add_argument("--loadout", action="append", default=[],
+                        metavar="UNIT_ID:FUEL_KG|keep[:PYLON=CLSID|PYLON=-,...]",
+                        help="set a slot's internal fuel and pylons ('-' empties one)")
+    parser.add_argument("--wind", metavar="MISSION_DIR_DEG:GROUND_SPEED_MPS",
+                        help="mission wind; 1.4x at 2,000 m and 2x at 8,000 m")
+    parser.add_argument("--temperature", type=float, metavar="CELSIUS")
     args = parser.parse_args()
+    loadouts: dict[int, dict] = {}
+    for text in args.loadout:
+        unit, fuel, *rest = text.split(":", 2)
+        pylons: dict[int, str] = {}
+        for item in (rest[0].split(",") if rest and rest[0] else []):
+            pylon, clsid = item.split("=", 1)
+            pylons[int(pylon)] = "" if clsid == "-" else clsid
+        loadouts[int(unit)] = {"fuel": None if fuel == "keep" else float(fuel), "pylons": pylons}
+    wind = None
+    if args.wind:
+        direction, speed = args.wind.split(":")
+        wind = (float(direction), float(speed))
     placements = []
     for text in args.place:
         parts = text.split(":")
@@ -193,7 +275,8 @@ def main() -> None:
             raise SystemExit(f"invalid --place {text!r}")
         placements.append((int(parts[0]), parts[1], parts[2],
                            float(parts[3]) if len(parts) == 4 else None))
-    metadata = prepare(args.source, args.output, args.log, placements)
+    metadata = prepare(args.source, args.output, args.log, placements, loadouts, wind,
+                       args.temperature)
     print(json.dumps({key: metadata[key] for key in ("output", "output_sha256", "runways")},
                      indent=2))
 
