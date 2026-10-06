@@ -108,6 +108,17 @@ def run(
     exit_code = 2
     try:
         session.start()
+        # Check the reset hook before resuming: the air start dives about
+        # 1,000 fpm/s, and this round trip after resume (0.9 s live on
+        # 2026-10-06) pushed the arm request past the 2,360-fpm limit.
+        reset_preflight = None
+        if arm and reset_after:
+            reset_preflight = PracticeClient().request()
+            if (
+                not reset_preflight["offline"] or reset_preflight["loading"]
+                or not reset_preflight["mission"] or not reset_preflight["reset_available"]
+            ):
+                raise PracticeError("a ready offline practice reset hook is required")
         if resume_before:
             practice = PracticeClient().request()
             if (
@@ -144,17 +155,12 @@ def run(
         if not arm:
             emit("PREPARED", session.prepare_overhead_recovery(airbase, runway, traffic_side))
             return 0
-        if reset_after:
-            practice = PracticeClient().request()
-            if (
-                not practice["offline"] or practice["loading"] or not practice["mission"]
-                or not practice["reset_available"]
-            ):
-                raise PracticeError("a ready offline practice reset hook is required")
-            emit("RESET_PREFLIGHT", practice)
-        emit("ARM_REQUESTED", session.land_at_airport(
+        arm_result = session.land_at_airport(
             confirmation or "", airbase, runway, traffic_side
-        ))
+        )
+        if reset_preflight is not None:
+            emit("RESET_PREFLIGHT", reset_preflight)
+        emit("ARM_REQUESTED", arm_result)
         attempt_started = True
         ack_deadline = time.monotonic() + 1.5
         deadline = time.monotonic() + (5 if break_only else 12) * 60

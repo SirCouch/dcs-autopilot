@@ -38,6 +38,29 @@ class LandingRunnerTests(unittest.TestCase):
         emit.assert_any_call("BREAK_PROBE_COMPLETE", downwind)
         session.stop.assert_called_once()
 
+    def test_reset_preflight_runs_before_resume_so_arming_is_prompt(self) -> None:
+        """The air start dives ~1,000 fpm/s; no hook round trip after resume."""
+        self.practice_client.request.return_value.update({
+            "paused": True, "aircraft_present": True, "player_unit": "1", "reset_state": "idle",
+        })
+        order: list[str] = []
+        self.practice_client.request.side_effect = (
+            lambda *args: order.append("practice request") or self.practice_client.request.return_value
+        )
+        session = Mock()
+        session.practice_action.side_effect = lambda action: order.append(action) or {}
+        session.land_at_airport.side_effect = lambda *args: order.append("arm") or {}
+        session.status.side_effect = [self.ready, {
+            "armed": False, "dcs_control_acknowledged": True,
+            "last_disarm_reason": "landing profile completed and aircraft stopped",
+        }]
+        with (
+            patch.object(runner, "FlightSession", return_value=session),
+            patch.object(runner, "emit"),
+        ):
+            runner.run(True, ARM_CONFIRMATION, reset_after=True, resume_before=True)
+        self.assertEqual(order[order.index("resume") + 1], "arm")
+
     def test_break_probe_waits_for_reciprocal_heading_and_stable_downwind(self) -> None:
         status = {
             "dcs_control_acknowledged": True,

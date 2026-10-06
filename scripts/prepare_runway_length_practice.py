@@ -6,6 +6,9 @@ For landing-condition testing:
   field (the original Al Dhafra slot's start). Runway geometry comes from the
   live DCS directory that mission hook v6 logs, never a hand-typed table.
 - ``--loadout``: a slot's internal fuel and pylon stores.
+- ``--speed``: a slot's air-start speed. The F-16 spawns at near-military
+  power and its 430-kt start steepens to a 2,400-fpm dive within seconds,
+  past the 2,360-fpm arming limit when arming is a second late.
 - ``--wind`` / ``--temperature``: the mission weather. ``--wind`` takes the
   mission file's own ``dir`` value; check the sign against the jet's measured
   wind (export v3) before relying on it.
@@ -39,11 +42,22 @@ local mission = assert(scope.mission)
 local config = assert(loadfile(arg[3], "t", {}))()
 local placements = config.placements
 local loadouts = config.loadouts
+local speeds = config.speeds or {}
 local loaded = {}
+local sped = {}
 for _, side in pairs(mission.coalition or {}) do
     for _, country in pairs(side.country or {}) do
         for _, group in pairs((country.plane or {}).group or {}) do
             for _, unit in pairs(group.units or {}) do
+                local speed = speeds[unit.unitId]
+                if speed then
+                    assert(unit.type == "F-16C_50", "only F-16 slots may be re-sped")
+                    unit.speed = speed
+                    for _, point in ipairs((group.route or {}).points or {}) do
+                        point.speed = speed
+                    end
+                    sped[#sped + 1] = {unitId = unit.unitId, speed = speed}
+                end
                 local load = loadouts[unit.unitId]
                 if load then
                     assert(unit.type == "F-16C_50", "only F-16 slots may be reloaded")
@@ -62,6 +76,9 @@ end
 local loadCount = 0
 for _ in pairs(loadouts) do loadCount = loadCount + 1 end
 assert(#loaded == loadCount, "every requested loadout slot must exist exactly once")
+local speedCount = 0
+for _ in pairs(speeds) do speedCount = speedCount + 1 end
+assert(#sped == speedCount, "every requested speed slot must exist exactly once")
 if config.wind then
     local wind = assert(mission.weather and mission.weather.wind, "mission wind required")
     wind.atGround = {dir = config.wind.dir, speed = config.wind.ground}
@@ -126,7 +143,7 @@ assert(#moved == count, "every requested slot must exist exactly once")
 local output = assert(io.open(arg[2], "w"))
 output:write("mission = ", encode(mission, false), "\n")
 output:close()
-print(encode({moved = moved, loaded = loaded, theatre = mission.theatre,
+print(encode({moved = moved, loaded = loaded, sped = sped, theatre = mission.theatre,
               weather = mission.weather}, true))
 """
 
@@ -157,7 +174,7 @@ def find_runway(catalog: tuple[RunwayCatalogEntry, ...], airbase: str, designato
 
 def lua_config(resolved: list[tuple[int, RunwayCatalogEntry, dict[str, float]]],
                loadouts: dict[int, dict], wind: tuple[float, float] | None,
-               temperature: float | None) -> str:
+               temperature: float | None, speeds: dict[int, float] | None = None) -> str:
     """The edits as a Lua table, so the mission editor needs no JSON parser."""
 
     lines = ["return {", "  placements = {"]
@@ -172,6 +189,9 @@ def lua_config(resolved: list[tuple[int, RunwayCatalogEntry, dict[str, float]]],
         fuel = "nil" if load["fuel"] is None else repr(load["fuel"])
         lines.append(f"    [{unit_id}] = {{fuel = {fuel}, pylons = {{{pylons}}}}},")
     lines.append("  },")
+    lines.append("  speeds = {" + ", ".join(
+        f"[{unit_id}] = {speed!r}" for unit_id, speed in (speeds or {}).items()
+    ) + "},")
     if wind is not None:
         direction, speed = wind
         lines.append(f"  wind = {{dir = {direction!r}, ground = {speed!r}, "
@@ -186,13 +206,14 @@ def prepare(source: Path, output: Path, log: Path,
             placements: list[tuple[int, str, str, float | None]],
             loadouts: dict[int, dict] | None = None,
             wind: tuple[float, float] | None = None,
-            temperature: float | None = None) -> dict:
+            temperature: float | None = None,
+            speeds: dict[int, float] | None = None) -> dict:
     if output.exists():
         raise ValueError(f"refusing to overwrite existing practice mission: {output}")
     logs = MissionLogSource([log])
     logs.poll(received_at=0.0)
     catalog = logs.directory.entries
-    if not catalog:
+    if placements and not catalog:
         raise ValueError("no runway directory in the DCS log; load a mission with hook v6 first")
     resolved = []
     for unit_id, airbase, designator, length_m in placements:
@@ -208,7 +229,7 @@ def prepare(source: Path, output: Path, log: Path,
             directory / name for name in ("mission", "modified", "prepare.lua", "config.lua")
         )
         script.write_text(LUA, encoding="utf-8")
-        config.write_text(lua_config(resolved, loadouts or {}, wind, temperature),
+        config.write_text(lua_config(resolved, loadouts or {}, wind, temperature, speeds),
                           encoding="utf-8")
         with zipfile.ZipFile(io.BytesIO(source_bytes)) as archive:
             original.write_bytes(archive.read("mission"))
@@ -255,6 +276,8 @@ def main() -> None:
     parser.add_argument("--wind", metavar="MISSION_DIR_DEG:GROUND_SPEED_MPS",
                         help="mission wind; 1.4x at 2,000 m and 2x at 8,000 m")
     parser.add_argument("--temperature", type=float, metavar="CELSIUS")
+    parser.add_argument("--speed", action="append", default=[], metavar="UNIT_ID:MPS",
+                        help="a slot's air-start speed (unit and route); repeatable")
     args = parser.parse_args()
     loadouts: dict[int, dict] = {}
     for text in args.loadout:
@@ -275,8 +298,9 @@ def main() -> None:
             raise SystemExit(f"invalid --place {text!r}")
         placements.append((int(parts[0]), parts[1], parts[2],
                            float(parts[3]) if len(parts) == 4 else None))
+    speeds = {int(unit): float(mps) for unit, mps in (text.split(":") for text in args.speed)}
     metadata = prepare(args.source, args.output, args.log, placements, loadouts, wind,
-                       args.temperature)
+                       args.temperature, speeds)
     print(json.dumps({key: metadata[key] for key in ("output", "output_sha256", "runways")},
                      indent=2))
 
