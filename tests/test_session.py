@@ -373,6 +373,42 @@ class FlightSessionTests(unittest.TestCase):
                 guarded._arming_failure_locked(accelerated) or "",
             )
 
+    def test_rate_guard_rides_a_receiver_stall_but_not_sustained_acceleration(self) -> None:
+        """Live 2026-10-06: DCS ran at exactly 1x while a 0.3 s receiver stall read 0.63x."""
+        guarded = FlightSession(
+            config=RuntimeConfig(telemetry_timeout_s=2.0, simulation_rate_guard=True),
+        )
+        start = time.monotonic()
+        with guarded._lock:
+            sequence, wall = 1, start
+            # Four seconds at 1x, packets every 0.1 s.
+            for step in range(41):
+                wall = start + step * 0.1
+                guarded._accept_telemetry_locked(
+                    parse_telemetry(telemetry_packet(sequence, 10.0 + step * 0.1)), wall,
+                )
+                sequence += 1
+            # The receiver stalls 0.35 s, then catches up on the model clock.
+            model = 14.0
+            for step in range(1, 10):
+                wall += 0.35 if step == 1 else 0.1
+                model += 0.1
+                guarded._accept_telemetry_locked(
+                    parse_telemetry(telemetry_packet(sequence, model)), wall,
+                )
+                sequence += 1
+                self.assertIsNone(guarded._simulation_rate_failure_locked(wall))
+            # Two seconds of 2x still fail.
+            for _ in range(20):
+                wall += 0.1
+                model += 0.2
+                guarded._accept_telemetry_locked(
+                    parse_telemetry(telemetry_packet(sequence, model)), wall,
+                )
+                sequence += 1
+            failure = guarded._simulation_rate_failure_locked(wall)
+            self.assertIn("simulation rate left", failure or "")
+
     def test_structured_external_hook_log_relay_is_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_name:
             log_path = Path(temporary_name) / "dcs.log"

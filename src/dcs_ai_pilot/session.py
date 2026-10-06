@@ -65,9 +65,11 @@ SIMULATION_RATE_MIN = 0.75
 SIMULATION_RATE_MAX = 1.25
 SIMULATION_RATE_WINDOW_S = 0.75
 SIMULATION_RATE_MAX_AGE_S = 2.0
-# Refueling evaluates the rate over a longer window once available: a 0.3 s
-# native stall reads 0.57x over 0.75 s but ~0.9x over 3 s, while sustained
-# acceleration or pause still fails. Landing keeps the 0.75 s window.
+# Every profile evaluates the rate over a longer window once available: a
+# 0.3 s stall reads 0.57x over 0.75 s but ~0.9x over 3 s, while sustained
+# acceleration or pause still fails. Landing joined refueling after live
+# 2026-10-06 run 6: DCS logged exact 1x (100 frames, +1.000 s model time per
+# second) while a receiver-side stall read 0.63x and released control.
 REFUELING_RATE_WINDOW_S = 3.0
 # Native frames have stalled for up to ~0.28 s; allow several before pausing.
 PRACTICE_RELEASE_WAIT_S = 1.0
@@ -1109,8 +1111,7 @@ class FlightSession:
             return "DCS simulation-rate measurement became stale; re-arm at 1x"
         rate = self._simulation_rate
         history = self._rate_history
-        if (self._refueling_profile is not None and len(history) > 1
-                and history[-1][0]-history[0][0] >= REFUELING_RATE_WINDOW_S*.9):
+        if len(history) > 1 and history[-1][0]-history[0][0] >= REFUELING_RATE_WINDOW_S*.9:
             rate = (history[-1][1]-history[0][1]) / (history[-1][0]-history[0][0])
         if not SIMULATION_RATE_MIN <= rate <= SIMULATION_RATE_MAX:
             return (
