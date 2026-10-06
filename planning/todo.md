@@ -156,7 +156,20 @@ Evidence gathered first (2026-10-05):
 - [x] Export stores once a second: per station, the store name
   (`LoGetPayloadInfo` + `LoGetNameByType`) and count.
 - [x] Parse into `Telemetry` (optional fields; v2 packets still accepted).
-  Installed in DCS 2026-10-05 (6a228eb); live values not yet checked.
+  Installed in DCS 2026-10-05 (6a228eb).
+- [x] Live check, 2026-10-06 (read-only probe, then two armed runs):
+  - Stores: names such as `fuel_tank_370gal`, `alq-184long`, `CATM-9M`,
+    `AIM-120C`; all recognised.
+  - Fuel: `fuel_internal` is total fuel, drop tanks included, as a fraction
+    of the 3,249-kg internal capacity; `fuel_external` reads 0. Read as kg it
+    gave 22,200 lb instead of 30,700 (fixed in abcc281).
+  - `LoGetTrueAirSpeed` is the inertial speed, so (IAS/TAS)^2 swung
+    0.75-1.30 with the wind. True airspeed is now |velocity - wind|;
+    density then reads 0.955 at 30 C near sea level (96279c3).
+  - Pressure: `LoGetBasicAtmospherePressure` returns nil.
+  - Wind: the mission `dir` is the direction the wind blows toward (the
+    briefing shows "340, Meteo 160"). At 1,300 ft it was 15 m/s, twice the
+    7 m/s set at the ground.
 
 ### 5.2 State estimation (`airframe.py`, offline)
 - [x] Gross weight = empty + fuel + stores + pylons, from game-file masses;
@@ -178,6 +191,28 @@ Evidence gathered first (2026-10-05):
 - [x] Runway choice and the long-landing rule use the same weight, density and
   wind. Also: wind correction angle on final and downwind; runway slope in
   the rollout stop (4975e54, 44f2e13, 492802c).
+- [x] Final turn on measured lift (96279c3), after live run 1 (2026-10-06,
+  slot 1, 30,600 lb, 24-kt head and 15-kt cross at pattern height) went
+  around 57 degrees off heading at 500 ft. With the weight measured, the
+  turn target fell to the 1-g on-speed (179 KCAS); the jet slowed to 192,
+  sat at the 14-14.7-degree AoA limit at 40-45 degrees bank and sank
+  2,400 fpm. The 2026-10-04 pass with the same load (weight unknown, so a
+  205-kt target) turned at 205-211 KCAS and landed.
+  - The estimator learns gear-down lift in flight from g, weight, CAS and
+    AoA (live 1.035-1.045 x F16LT's model).
+  - Turn speed holds 12.5 degrees AoA in a 45-degree bank (211 KCAS at
+    30,700 lb), tapering to final speed; bank is capped where the wing
+    reaches 13 degrees AoA.
+  - Downwind spacing is the design turn's diameter, less the crosswind drift
+    during the turn, never under the grader's 1.2 NM; downwind speed is the
+    turn entry speed if faster than 200 kt.
+  - The final-turn radius is computed through the air, with the drift over
+    the remaining arc.
+  - Without export v3 (grader weight only) the flown law is unchanged.
+  - `tests/lift_turn_plant.py` replays the live entry: the old law goes
+    around at the AoA limit, the new law reaches FINAL. The plant is about
+    10 degrees pessimistic against the 2026-10-04 success, so it ranks laws
+    but does not predict pass/fail.
 
 ### 5.4 Test matrix
 - [x] Offline: weight (light, heavy with tanks), elevation (sea level,
@@ -186,9 +221,13 @@ Evidence gathered first (2026-10-05):
   `tests/test_landing_conditions_matrix.py`: 24 cases pass; found and fixed
   the missing crosswind crab.
 - [ ] Live, each a supervised landing with the arming phrase. Mission
-  `93rd-F16-conditions-20261005.miz` (wind dir 340 / 7 m/s, 30 C; slot 1
-  standard, 2 heavy, 6 light at Al Dhafra 13; 4 Kerman 16; 5 Lavan 11 light).
-  Check the wind sign against the measured wind first:
+  `93rd-F16-conditions-20261005.miz` (wind from 160 / 7 m/s at the ground,
+  30 C; slot 1 standard, 2 heavy, 6 light at Al Dhafra 13; 4 Kerman 16;
+  5 Lavan 11 light). Runs so far (slot 1, 30,700 lb):
+  - run 1: final-turn go-around (above);
+  - run 2 (96279c3): learned lift 1.035, density 0.955, 209-kt downwind;
+    released on the downwind by a DCS hitch (ANTIFREEZE, sim rate 0.44x),
+    not by the pilot.
   - sea level, calm, light (baseline);
   - high field (Kerman 1,751 m or Shiraz 1,487 m);
   - headwind with gusts, and a crosswind;
