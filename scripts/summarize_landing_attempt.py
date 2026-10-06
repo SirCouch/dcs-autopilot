@@ -65,6 +65,10 @@ def sample(record: dict) -> dict:
         "disarm": payload.get("last_disarm_reason"),
         "error": payload.get("last_error"),
         "runway_length_m": _get(relative, "runway", "length_m"),
+        "airframe": pattern.get("airframe") or payload.get("airframe"),
+        "weight_source": _get(pattern, "energy_reference", "landing_weight_source"),
+        "target_kts": _get(pattern, "target", "airspeed_kts"),
+        "runway_elevation_m": _get(relative, "runway", "threshold_world_m", "y_elevation"),
     }
 
 
@@ -103,6 +107,23 @@ def main() -> None:
         if stage == "TOUCHDOWN" and "touchdown_along_m" not in facts:
             facts["touchdown_along_m"] = s["along_m"]
             facts["touchdown_ias_kts"] = s["ias_kts"]
+        if s["stage"] in {"FINAL", "FLARE"} and isinstance(s["airframe"], dict):
+            # What the controller measured and used on final (last sample wins).
+            airframe = s["airframe"]
+            wind = airframe.get("wind") or {}
+            facts.update({
+                "weight_lb": airframe.get("weight_lb"),
+                "weight_source": s["weight_source"],
+                "density_ratio": airframe.get("density_ratio"),
+                "headwind_kts": wind.get("headwind_kts"),
+                "crosswind_kts": wind.get("crosswind_kts"),
+                "gust_increment_kts": airframe.get("gust_increment_kts"),
+                "braking_decel_mps2": airframe.get("braking_decel_mps2"),
+                "final_throttle_trim": airframe.get("final_throttle_trim"),
+                "final_target_kts": s["target_kts"],
+            })
+        if isinstance(s["runway_elevation_m"], (int, float)):
+            facts["runway_elevation_m"] = s["runway_elevation_m"]
         if isinstance(s["runway_length_m"], (int, float)) and "runway_length_m" not in facts:
             length = s["runway_length_m"]
             facts["runway_length_m"] = length

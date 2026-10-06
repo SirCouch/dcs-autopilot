@@ -150,38 +150,45 @@ Evidence gathered first (2026-10-05):
   friction, limits it, so heavier jets stop slower.
 
 ### 5.1 Sensors (export v3, offline then live)
-- [ ] Export fuel (`LoGetEngineInfo` internal/external kg), wind at the jet
+- [x] Export fuel (`LoGetEngineInfo` internal/external kg), wind at the jet
   (`LoGetVectorWindVelocity`), static pressure, sideslip, and
   speedbrake/flaps/wheel-brake state (`LoGetMechInfo`).
-- [ ] Export stores once a second: per station, the store name
+- [x] Export stores once a second: per station, the store name
   (`LoGetPayloadInfo` + `LoGetNameByType`) and count.
-- [ ] Parse into `Telemetry` (optional fields; v2 packets still accepted).
+- [x] Parse into `Telemetry` (optional fields; v2 packets still accepted).
+  Installed in DCS 2026-10-05 (6a228eb); live values not yet checked.
 
 ### 5.2 State estimation (`airframe.py`, offline)
-- [ ] Gross weight = empty + fuel + stores + pylons, from game-file masses;
+- [x] Gross weight = empty + fuel + stores + pylons, from game-file masses;
   cross-check against the AoA/CAS/g aerodynamic estimate.
-- [ ] Air density from measured IAS/TAS; ISA from elevation only as fallback.
-- [ ] Wind at the jet: smoothed vector, runway-frame head/cross components,
+- [x] Air density from measured IAS/TAS; ISA from elevation only as fallback.
+- [x] Wind at the jet: smoothed vector, runway-frame head/cross components,
   gust amplitude over a sliding window.
 
 ### 5.3 Control laws (offline, then live)
-- [ ] Approach speed: on-speed CAS for the measured weight and target AoA, plus
+- [x] Approach speed: on-speed CAS for the measured weight and target AoA, plus
   half the steady headwind and the full gust (capped); the stability gates
   follow this reference.
-- [ ] Throttle: PI on IAS through `pid.PID`, integral as learned trim (replaces
+- [x] Throttle: PI on IAS through `pid.PID`, integral as learned trim (replaces
   the fixed 0.35 on final).
-- [ ] Crosswind: crab on final (judge track, not heading, in the stability
+- [x] Crosswind: crab on final (judge track, not heading, in the stability
   gates), rudder de-crab in the flare.
-- [ ] Rollout: braking deceleration from brake torque, weight and friction;
+- [x] Rollout: braking deceleration from brake torque, weight and friction;
   stopping distance from touchdown ground speed (wind and density included).
-- [ ] Runway choice and the long-landing rule use the same weight, density and
-  wind.
+- [x] Runway choice and the long-landing rule use the same weight, density and
+  wind. Also: wind correction angle on final and downwind; runway slope in
+  the rollout stop (4975e54, 44f2e13, 492802c).
 
 ### 5.4 Test matrix
-- [ ] Offline: weight (light, heavy with tanks), elevation (sea level,
+- [x] Offline: weight (light, heavy with tanks), elevation (sea level,
   1,500-1,750 m), wind (calm, 20-kt head, 15-kt cross, gusts, 5-kt tail)
   across the approach and ground plants.
-- [ ] Live, each a supervised landing with the arming phrase:
+  `tests/test_landing_conditions_matrix.py`: 24 cases pass; found and fixed
+  the missing crosswind crab.
+- [ ] Live, each a supervised landing with the arming phrase. Mission
+  `93rd-F16-conditions-20261005.miz` (wind dir 340 / 7 m/s, 30 C; slot 1
+  standard, 2 heavy, 6 light at Al Dhafra 13; 4 Kerman 16; 5 Lavan 11 light).
+  Check the wind sign against the measured wind first:
   - sea level, calm, light (baseline);
   - high field (Kerman 1,751 m or Shiraz 1,487 m);
   - headwind with gusts, and a crosswind;
