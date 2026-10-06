@@ -19,6 +19,12 @@ import math
 from collections import deque
 from dataclasses import dataclass
 
+from .f16lt import (
+    LANDING_WEIGHT_CAS_PER_AOA_DEG_KTS,
+    LANDING_WEIGHT_REFERENCE_CAS_AT_11_AOA_KTS,
+    LANDING_WEIGHT_REFERENCE_LB,
+    on_speed_cas_kts,
+)
 from .models import FUEL_CAPACITY_KG, StoreItem, Telemetry, Vec3
 
 KG_TO_LB = 2.2046226218
@@ -34,6 +40,18 @@ F16_MAX_MASS_KG = 19_187.0
 DEFAULT_LANDING_MASS_KG = 30_000.0 / KG_TO_LB
 BRAKING_FORCE_N = 2.5 * DEFAULT_LANDING_MASS_KG
 FRICTION_LIMIT_MPS2 = 0.55 * 9.80665 * 0.85
+
+# Gear-down lift. F16LT's 1-g CAS at an AoA, (145 - 5 (AoA - 11)) kt at
+# 20,000 lb scaled by sqrt(weight), read 4-5% slow live (2026-10-06, 30,600
+# lb measured, 7-15 degrees AoA): either the lift or the counted mass (pilot,
+# gun, pylons) differs. The estimator learns the ratio in flight from load
+# factor, weight, CAS and AoA, so the two errors cancel either way.
+LIFT_RATIO_TIME_CONSTANT_S = 5.0
+LIFT_SAMPLE_AOA_DEG = (7.0, 15.0)
+LIFT_SAMPLE_LOAD_FACTOR = (0.8, 2.0)
+LIFT_SAMPLE_MIN_IAS_KTS = 120.0
+LIFT_SAMPLE_MIN_AGL_M = 15.0
+LIFT_RATIO_LIMITS = (0.85, 1.20)
 
 UNKNOWN_STORE_MASS_KG = 250.0
 # Ordered: the first matching fragment wins.
@@ -77,6 +95,12 @@ def store_mass_kg(name: str) -> tuple[float, bool]:
     return UNKNOWN_STORE_MASS_KG, False
 
 
+def isa_density_ratio(elevation_m: float) -> float:
+    """International Standard Atmosphere density ratio below 11 km."""
+
+    return max(0.05, 1.0 - 2.25577e-5 * elevation_m) ** 4.2559
+
+
 def braking_deceleration_mps2(mass_kg: float | None) -> float:
     """Wheel-braking deceleration the rollout can count on at this mass."""
     mass = DEFAULT_LANDING_MASS_KG if mass_kg is None or mass_kg <= 0 else mass_kg
@@ -112,6 +136,7 @@ class AirframeEstimator:
         self._fuel_kg: float | None = None
         self._wind: Vec3 | None = None
         self._density_ratio: float | None = None
+        self._lift_ratio: float | None = None
         self._last_time: float | None = None
         self._wind_history: deque[tuple[float, float, float]] = deque()
 
@@ -140,6 +165,7 @@ class AirframeEstimator:
             self._wind_history.append((now, wind.x, wind.z))
             while self._wind_history and self._wind_history[0][0] < now - self.GUST_WINDOW_S:
                 self._wind_history.popleft()
+        self._update_lift_ratio(telemetry, dt)
         sigma = telemetry.density_ratio
         if sigma is not None and 0.2 < sigma < 1.5:
             if self._density_ratio is None or dt <= 0.0:
@@ -147,6 +173,45 @@ class AirframeEstimator:
             else:
                 alpha = dt / (self.DENSITY_TIME_CONSTANT_S + dt)
                 self._density_ratio += alpha * (sigma - self._density_ratio)
+
+    def _update_lift_ratio(self, telemetry: Telemetry, dt: float) -> None:
+        weight = self.weight_lb
+        accel = telemetry.acceleration_g
+        if (
+            weight is None or accel is None or telemetry.aoa_rad is None
+            or telemetry.ias_kts is None or telemetry.gear_down is not True
+            or telemetry.agl_m is None or telemetry.agl_m < LIFT_SAMPLE_MIN_AGL_M
+            or telemetry.ias_kts < LIFT_SAMPLE_MIN_IAS_KTS
+        ):
+            return
+        aoa = math.degrees(telemetry.aoa_rad)
+        load = accel.y
+        if not (
+            LIFT_SAMPLE_AOA_DEG[0] <= aoa <= LIFT_SAMPLE_AOA_DEG[1]
+            and LIFT_SAMPLE_LOAD_FACTOR[0] <= load <= LIFT_SAMPLE_LOAD_FACTOR[1]
+        ):
+            return
+        model = LANDING_WEIGHT_REFERENCE_CAS_AT_11_AOA_KTS - (
+            LANDING_WEIGHT_CAS_PER_AOA_DEG_KTS * (aoa - 11.0)
+        )
+        measured = telemetry.ias_kts * math.sqrt(LANDING_WEIGHT_REFERENCE_LB / (weight * load))
+        sample = min(max(measured / model, LIFT_RATIO_LIMITS[0]), LIFT_RATIO_LIMITS[1])
+        if self._lift_ratio is None:
+            self._lift_ratio = sample
+        elif dt > 0.0:
+            self._lift_ratio += dt / (LIFT_RATIO_TIME_CONSTANT_S + dt) * (
+                sample - self._lift_ratio
+            )
+
+    @property
+    def lift_ratio(self) -> float | None:
+        """Measured 1-g CAS over F16LT's at the same AoA (gear down)."""
+        return self._lift_ratio
+
+    def one_g_cas_kts(self, weight_lb: float | None, aoa_deg: float) -> float | None:
+        """CAS that holds 1 g at this AoA, scaled by the measured lift."""
+        base = on_speed_cas_kts(weight_lb, aoa_deg)
+        return None if base is None else base * (self._lift_ratio or 1.0)
 
     @property
     def stores_mass_kg(self) -> tuple[float, int]:
@@ -203,6 +268,7 @@ class AirframeEstimator:
             "unrecognised_stores": unknown,
             "density_ratio": None if self._density_ratio is None else round(self._density_ratio, 4),
             "braking_decel_mps2": round(braking_deceleration_mps2(self.gross_mass_kg), 2),
+            "lift_ratio": None if self._lift_ratio is None else round(self._lift_ratio, 3),
         }
         if wind is not None:
             summary["wind"] = {

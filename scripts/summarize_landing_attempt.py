@@ -119,6 +119,7 @@ def main() -> None:
                 "crosswind_kts": wind.get("crosswind_kts"),
                 "gust_increment_kts": airframe.get("gust_increment_kts"),
                 "braking_decel_mps2": airframe.get("braking_decel_mps2"),
+                "lift_ratio": airframe.get("lift_ratio"),
                 "final_throttle_trim": airframe.get("final_throttle_trim"),
                 "final_target_kts": s["target_kts"],
             })

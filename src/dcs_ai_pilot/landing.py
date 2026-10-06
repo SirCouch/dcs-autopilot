@@ -6,7 +6,7 @@ import math
 import statistics
 from dataclasses import asdict, dataclass, replace
 
-from .airframe import AirframeEstimator, braking_deceleration_mps2
+from .airframe import AirframeEstimator, braking_deceleration_mps2, isa_density_ratio
 from .control import ControllerConfig, FlightController
 from .f16lt import (
     AEROBRAKE_TARGET_PITCH_DEG,
@@ -134,6 +134,25 @@ FINAL_TURN_ROLLOUT_BANK_PER_DEG = 5.0
 FINAL_TURN_ROLLOUT_RATE_DEG_S = 10.0
 FINAL_TURN_ROLLOUT_RESPONSE_LEAD_S = 1.2
 FINAL_TURN_ROLLOUT_TRACK_LAG_LIMIT_S = 1.4
+# Lift sets the final turn (live 2026-10-06, 30,700 lb, wind 160 at 15 m/s
+# at pattern height): at 192 KCAS the wing held about 1.2 g at 13-14 degrees
+# AoA, so a 40-45-degree bank sank 2,400 fpm and went around 57 degrees off
+# heading at 500 ft, where the 2026-10-04 pass (same load, weight unknown so
+# a 205-kt target) turned at 205-211 KCAS, 45-48 degrees, AoA 11-13.7 and
+# landed. The design turn is the grader's 45 degrees at 12.5 degrees AoA
+# (211 KCAS at 30,700 lb); speed, downwind spacing and the bank cap follow
+# from measured weight, lift, density and wind.
+FINAL_TURN_DESIGN_BANK_DEG = FINAL_TURN_BANK_DEG
+FINAL_TURN_DESIGN_AOA_DEG = 12.5
+# One degree below the 14-degree high-AoA guard, so the vertical loop keeps
+# room to arrest a sink at the bank cap.
+FINAL_TURN_LIFT_LIMIT_AOA_DEG = 13.0
+FINAL_TURN_LIFT_MIN_BANK_DEG = 15.0
+FINAL_TURN_MAX_SPEED_KTS = 230.0
+# Turn speed holds until this much heading is left, then tapers to final.
+FINAL_TURN_SPEED_TAPER_START_DEG = 135.0
+FINAL_TURN_SPEED_TAPER_END_DEG = 45.0
+DOWNWIND_MAX_SPACING_NM = 2.0
 FINAL_CAPTURE_MAX_BANK_DEG = 45.0
 FINAL_CAPTURE_BANK_PER_DEG = 3.0
 FINAL_CAPTURE_HEADING_BANK_GAIN = 3.0
@@ -760,7 +779,7 @@ class LandingProfileExecutor:
                 gear_down = True
         elif phase == "DOWNWIND":
             heading = self._downwind_capture_heading(geometry, telemetry)
-            speed = DOWNWIND_AIRSPEED_KTS
+            speed = self._downwind_speed_kts(telemetry)
             current_heading = (
                 self.runway.reciprocal_deg
                 if telemetry.heading_deg is None
@@ -820,7 +839,7 @@ class LandingProfileExecutor:
                 # aircraft has actually established the overlay's pattern.
                 stage = "DOWNWIND_CAPTURE"
                 heading = self._downwind_capture_heading(geometry, telemetry)
-                speed = DOWNWIND_AIRSPEED_KTS
+                speed = self._downwind_speed_kts(telemetry)
                 max_bank = DOWNWIND_CAPTURE_MAX_BANK_DEG
                 gear_down = True
             else:
@@ -844,7 +863,10 @@ class LandingProfileExecutor:
                 # 190-KCAS trial sustained the 14-degree AoA guard and lost
                 # its altitude margin before alignment. Retain the qualified
                 # upper target until a stable weight estimate is available.
-                speed = self._on_speed_target(telemetry, target_aoa)
+                speed = self._final_turn_speed_kts(
+                    self._on_speed_target(telemetry, target_aoa),
+                    self._final_turn_course_offset_deg(telemetry),
+                )
                 if self._landing_weight_lb is None:
                     speed = self._human_final_speed.maximum
                 max_bank = self._final_turn_bank_limit(telemetry, geometry)
@@ -1170,14 +1192,24 @@ class LandingProfileExecutor:
             spacing_on_pattern_side_m - rollout_buffer_m,
             self.runway.width_m,
         )
-        required_radius_m = max(
-            turn_displacement_m / turn_denominator,
-            self.runway.width_m * 2.0,
-        )
+        airspeed_mps = telemetry.true_airspeed_mps
         speed_mps = (
-            (telemetry.ground_speed_kts / MPS_TO_KNOTS)
+            airspeed_mps if airspeed_mps is not None
+            else (telemetry.ground_speed_kts / MPS_TO_KNOTS)
             if telemetry.ground_speed_kts is not None
             else (telemetry.tas_mps or telemetry.ias_mps or 100.0)
+        )
+        # Bank sets the radius through the air. Over the remaining arc
+        # (course offset x R / V) the wind moves the air mass; outward drift
+        # needs a wider air path to cover the same ground. Measured live: the
+        # ground-speed radius asked for 47 degrees where 37 sufficed.
+        outward_mps = self._outward_wind_mps() if airspeed_mps is not None else 0.0
+        drift_denominator = turn_denominator - outward_mps * math.radians(course_offset) / max(
+            speed_mps, 30.0,
+        )
+        required_radius_m = max(
+            turn_displacement_m / max(drift_denominator, 0.05),
+            self.runway.width_m * 2.0,
         )
         required_bank = math.degrees(math.atan2(speed_mps * speed_mps, 9.80665 * required_radius_m))
         bank_limit = clamp(
@@ -1185,6 +1217,9 @@ class LandingProfileExecutor:
             FINAL_TURN_MIN_CAPTURE_BANK_DEG,
             FINAL_TURN_MAX_CAPTURE_BANK_DEG,
         )
+        lift_bank_limit = self._turn_lift_bank_limit_deg(telemetry)
+        if lift_bank_limit is not None:
+            bank_limit = min(bank_limit, lift_bank_limit)
         if heading_offset < FINAL_TURN_ROLLOUT_START_DEG:
             rollout_limit = max(
                 8.0,
@@ -1285,10 +1320,92 @@ class LandingProfileExecutor:
             bank_limit = min(bank_limit, FINAL_TURN_ENTRY_BANK_LIMIT_DEG)
         return bank_limit
 
+    def _outward_wind_mps(self) -> float:
+        """Measured wind component carrying the jet away from the runway."""
+        wind = self.airframe.wind
+        if wind is None:
+            return 0.0
+        _headwind, crosswind_from_right = wind.components_mps(self.runway.heading_deg)
+        return -self.side * crosswind_from_right
+
+    def _measured_one_g_cas_kts(self, aoa_deg: float) -> float | None:
+        """1-g CAS at an AoA from the measured weight, else None.
+
+        F16LT's lift until the estimator has learned the ratio on the
+        gear-down downwind. The grader's weight is an AoA/CAS estimate taken
+        while maneuvering (40,000 lb on passes whose turn lift matched about
+        30,000 lb): too coarse to cap bank or widen the pattern, so without
+        export v3 those paths are unchanged.
+        """
+        weight_lb = self.airframe.weight_lb
+        if weight_lb is None:
+            return None
+        return self.airframe.one_g_cas_kts(weight_lb, aoa_deg)
+
+    def _turn_lift_bank_limit_deg(self, telemetry: Telemetry) -> float | None:
+        """Steepest level bank the wing holds at the AoA limit and this CAS."""
+        one_g = self._measured_one_g_cas_kts(FINAL_TURN_LIFT_LIMIT_AOA_DEG)
+        if one_g is None or telemetry.ias_kts is None:
+            return None
+        load = (telemetry.ias_kts / one_g) ** 2
+        bank = math.degrees(math.acos(1.0 / load)) if load > 1.0 else 0.0
+        return max(FINAL_TURN_LIFT_MIN_BANK_DEG, bank)
+
+    def _final_turn_speed_kts(self, floor_kts: float, course_offset_deg: float) -> float:
+        """Hold the design AoA in the design bank, then taper to final speed.
+
+        The 1-g on-speed in a 45-degree bank asks for 1.41 g at that speed's
+        AoA. Live, the throttle cut to 0.19 to slow to it and the jet sank.
+        """
+        one_g = self._measured_one_g_cas_kts(FINAL_TURN_DESIGN_AOA_DEG)
+        if one_g is None:
+            return floor_kts
+        turn = max(floor_kts, min(
+            one_g / math.sqrt(math.cos(math.radians(FINAL_TURN_DESIGN_BANK_DEG))),
+            FINAL_TURN_MAX_SPEED_KTS,
+        ))
+        fraction = clamp(
+            (course_offset_deg - FINAL_TURN_SPEED_TAPER_END_DEG)
+            / (FINAL_TURN_SPEED_TAPER_START_DEG - FINAL_TURN_SPEED_TAPER_END_DEG),
+            0.0, 1.0,
+        )
+        return floor_kts + (turn - floor_kts) * fraction
+
+    def _downwind_speed_kts(self, telemetry: Telemetry) -> float:
+        """Grader downwind speed, or the final-turn entry speed if faster."""
+        if self._measured_one_g_cas_kts(FINAL_TURN_DESIGN_AOA_DEG) is None:
+            return DOWNWIND_AIRSPEED_KTS
+        floor = self._on_speed_target(telemetry, FINAL_TURN_AOA_DEG)
+        return max(DOWNWIND_AIRSPEED_KTS, self._final_turn_speed_kts(floor, 180.0))
+
+    def _downwind_spacing_m(self) -> float:
+        """Downwind spacing whose design turn ends on centerline.
+
+        The design turn's air radius is V^2 / (g sin 45) for the 1-g true
+        airspeed V at the design AoA, so it grows with weight and density
+        altitude. Wind carrying the jet away from the runway during the turn
+        shortens the spacing it needs; toward the runway lengthens it. Never
+        tighter than the grader's 1.2 NM.
+        """
+        floor = DOWNWIND_SPACING_NM * NM_M
+        one_g = self._measured_one_g_cas_kts(FINAL_TURN_DESIGN_AOA_DEG)
+        if one_g is None:
+            return floor
+        sigma = self.airframe.density_ratio or isa_density_ratio(self.runway.threshold_y_m)
+        airspeed = one_g / MPS_TO_KNOTS / math.sqrt(sigma)
+        bank = math.radians(FINAL_TURN_DESIGN_BANK_DEG)
+        radius = airspeed * airspeed / (9.80665 * math.sin(bank))
+        turn_time_s = math.pi * radius / (airspeed / math.sqrt(math.cos(bank)))
+        spacing = (
+            2.0 * radius + self.runway.width_m * FINAL_TURN_ROLLOUT_BUFFER_WIDTHS
+            - self._outward_wind_mps() * turn_time_s
+        )
+        return clamp(spacing, floor, DOWNWIND_MAX_SPACING_NM * NM_M)
+
     def _downwind_capture_heading(
         self, geometry: RunwayGeometry, telemetry: Telemetry | None = None,
     ) -> float:
-        target_lateral_m = self.side * DOWNWIND_SPACING_NM * NM_M
+        target_lateral_m = self.side * self._downwind_spacing_m()
         lateral_error_m = target_lateral_m - geometry.lateral_m
         intercept = clamp(
             -lateral_error_m / NM_M * DOWNWIND_SPACING_INTERCEPT_GAIN,
@@ -1309,8 +1426,14 @@ class LandingProfileExecutor:
         if telemetry.heading_deg is None or telemetry.ias_kts is None:
             return False
         heading_error = abs(angle_diff(telemetry.heading_deg, self.runway.reciprocal_deg))
-        spacing_error_nm = abs(
-            geometry.lateral_m / NM_M - self.side * DOWNWIND_SPACING_NM
+        # Anywhere from the grader's 1.2 NM out to the scheduled spacing is an
+        # established downwind; the capture heading keeps steering toward the
+        # schedule until the perch.
+        spacing_nm = geometry.lateral_m * self.side / NM_M
+        spacing_error_nm = max(
+            DOWNWIND_SPACING_NM - spacing_nm,
+            spacing_nm - self._downwind_spacing_m() / NM_M,
+            0.0,
         )
         bank_deg = abs(math.degrees(telemetry.bank_rad or 0.0))
         return (
@@ -1469,7 +1592,7 @@ class LandingProfileExecutor:
         in a 15-kt crosswind, conditions matrix).
         """
         wind = self.airframe.wind
-        airspeed = telemetry.tas_mps or telemetry.ias_mps
+        airspeed = telemetry.true_airspeed_mps or telemetry.ias_mps
         if wind is None or not airspeed or airspeed < 30.0:
             return 0.0
         _headwind, crosswind = wind.components_mps(

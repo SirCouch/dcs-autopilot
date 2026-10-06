@@ -1,0 +1,158 @@
+"""The final turn and downwind follow measured weight, lift, density and wind.
+
+Live 2026-10-06 (Al Dhafra 13, 30,600 lb measured, wind from 160 at 15 m/s at
+pattern height): with the measured weight the turn target dropped to the 1-g
+on-speed, 179 KCAS; the jet decayed to 192 KCAS, held the 14-14.7-degree AoA
+limit at 40-45 degrees bank, sank 2,400 fpm and went around 57 degrees off
+heading at 500 ft.
+"""
+
+from __future__ import annotations
+
+import math
+import unittest
+from unittest import mock
+
+from lift_turn_plant import LiftLimitedTurnPlant, one_g_cas_kts
+
+from dcs_ai_pilot.airframe import AirframeEstimator
+from dcs_ai_pilot.f16lt import DOWNWIND_SPACING_NM, final_entry_gate_met
+from dcs_ai_pilot.landing import (
+    FINAL_TURN_LIFT_LIMIT_AOA_DEG,
+    LandingProfileExecutor,
+)
+from dcs_ai_pilot.mission import NM_M, MissionState, Runway, runway_geometry
+
+RUNWAY = Runway(
+    airbase="Al Dhafra AFB", designator="13", heading_deg=0.0, width_m=60.0,
+    length_m=3_475.8, threshold_x_m=0.0, threshold_y_m=0.0, threshold_z_m=0.0,
+)
+
+
+def mission(phase: str) -> MissionState:
+    return MissionState(sequence=1, received_at=1.0, active=True,
+                        fields={"phase": phase, "version": "0.3.0"})
+
+
+def primed(plant: LiftLimitedTurnPlant, traffic_side: str = "left") -> LandingProfileExecutor:
+    """A profile that has flown a few seconds of gear-down downwind."""
+    profile = LandingProfileExecutor(RUNWAY, traffic_side=traffic_side)
+    for sequence in range(40):
+        profile.update(plant.telemetry(sequence), mission("DOWNWIND"), dt=0.05)
+    return profile
+
+
+def fly_final_turn(plant: LiftLimitedTurnPlant, profile: LandingProfileExecutor) -> dict:
+    phase, outcome = "FINAL_TURN", {"go_around": None, "final_agl_ft": None}
+    for sequence in range(40, 40 + 1_400):
+        command = profile.update(plant.telemetry(sequence), mission(phase), dt=0.05)
+        if profile.last_guidance.go_around_reason:
+            outcome["go_around"] = profile.last_guidance.go_around_reason
+            break
+        plant.step(command, 0.05)
+        geometry = runway_geometry(RUNWAY, plant.telemetry(sequence))
+        if phase == "FINAL_TURN" and final_entry_gate_met(geometry, math.degrees(plant.bank)):
+            phase = "FINAL"
+            outcome["final_agl_ft"] = plant.height_m / 0.3048
+            outcome["final_lateral_m"] = geometry.lateral_m
+            break
+    outcome["maximum_aoa_deg"] = plant.maximum_aoa_deg
+    return outcome
+
+
+def live_entry() -> LiftLimitedTurnPlant:
+    """The 2026-10-06 FINAL_TURN start, rotated to runway heading 000."""
+    return LiftLimitedTurnPlant(
+        weight_lb=30_600.0, along_m=-3_472.0, lateral_m=-2_674.0, heading_deg=168.5,
+        agl_ft=1_277.0, ias_kts=203.0, wind_north_mps=-12.5, wind_east_mps=-7.76,
+        vertical_speed_fpm=500.0,
+    )
+
+
+class LiftCalibrationTests(unittest.TestCase):
+    def test_estimator_learns_the_measured_lift_ratio(self) -> None:
+        plant = LiftLimitedTurnPlant(
+            weight_lb=30_600.0, along_m=0.0, lateral_m=-2_500.0, heading_deg=180.0,
+            agl_ft=1_300.0, ias_kts=205.0,
+        )
+        estimator = AirframeEstimator()
+        for sequence in range(200):
+            estimator.update(plant.telemetry(sequence))
+            plant.time_s += 0.05
+        self.assertAlmostEqual(estimator.lift_ratio, 1.045, delta=0.005)
+        self.assertAlmostEqual(
+            estimator.one_g_cas_kts(30_600.0, 13.0), one_g_cas_kts(30_600.0, 13.0), delta=1.0,
+        )
+
+    def test_unknown_weight_learns_nothing(self) -> None:
+        plant = LiftLimitedTurnPlant(
+            weight_lb=30_600.0, along_m=0.0, lateral_m=-2_500.0, heading_deg=180.0,
+            agl_ft=1_300.0, ias_kts=205.0, report_weight=False,
+        )
+        estimator = AirframeEstimator()
+        estimator.update(plant.telemetry(0))
+        self.assertIsNone(estimator.lift_ratio)
+
+
+class MeasuredTurnTests(unittest.TestCase):
+    def test_spacing_grows_with_weight_and_follows_crosswind_drift(self) -> None:
+        def spacing_nm(weight_lb: float, wind_east_mps: float = 0.0, side: str = "left") -> float:
+            plant = LiftLimitedTurnPlant(
+                weight_lb=weight_lb, along_m=0.0, lateral_m=-2_500.0, heading_deg=180.0,
+                agl_ft=1_300.0, ias_kts=205.0, wind_east_mps=wind_east_mps,
+            )
+            return primed(plant, side)._downwind_spacing_m() / NM_M
+
+        self.assertAlmostEqual(spacing_nm(22_000.0), DOWNWIND_SPACING_NM)
+        heavy = spacing_nm(30_600.0)
+        self.assertGreater(heavy, 1.3)
+        self.assertLess(heavy, 1.5)
+        # Left traffic: a wind toward the west carries the jet away from the
+        # runway during the turn, so it needs less spacing; toward the east more.
+        self.assertLess(spacing_nm(30_600.0, wind_east_mps=-7.76), heavy - 0.1)
+        self.assertGreater(spacing_nm(30_600.0, wind_east_mps=7.76), heavy + 0.1)
+        # Right traffic mirrors it.
+        self.assertGreater(spacing_nm(30_600.0, wind_east_mps=-7.76, side="right"), heavy + 0.1)
+
+    def test_bank_cap_and_turn_speed_follow_weight(self) -> None:
+        plant = live_entry()
+        profile = primed(plant)
+        telemetry = plant.telemetry(40)
+        # At 203 KCAS the 30,600-lb jet holds 1.35 g at the AoA limit: 42 degrees.
+        cap = profile._turn_lift_bank_limit_deg(telemetry)
+        expected_load = (203.0 / one_g_cas_kts(30_600.0, FINAL_TURN_LIFT_LIMIT_AOA_DEG)) ** 2
+        self.assertAlmostEqual(cap, math.degrees(math.acos(1.0 / expected_load)), delta=1.5)
+        # The turn flies near the speed that worked live (205-211 KCAS), not
+        # the 179-KCAS 1-g on-speed, and tapers to the final target.
+        entry = profile._final_turn_speed_kts(179.6, 180.0)
+        self.assertGreater(entry, 205.0)
+        self.assertLess(entry, 216.0)
+        self.assertAlmostEqual(profile._final_turn_speed_kts(179.6, 30.0), 179.6)
+
+    def test_grader_weight_alone_keeps_the_flown_law(self) -> None:
+        plant = LiftLimitedTurnPlant(
+            weight_lb=30_600.0, along_m=0.0, lateral_m=-2_500.0, heading_deg=180.0,
+            agl_ft=1_300.0, ias_kts=205.0, report_weight=False,
+        )
+        profile = primed(plant)
+        self.assertIsNone(profile._turn_lift_bank_limit_deg(plant.telemetry(40)))
+        self.assertEqual(profile._downwind_spacing_m(), DOWNWIND_SPACING_NM * NM_M)
+        self.assertEqual(profile._final_turn_speed_kts(180.0, 180.0), 180.0)
+
+    def test_live_windy_heavy_final_turn_now_captures(self) -> None:
+        outcome = fly_final_turn(live_entry(), primed(live_entry()))
+        self.assertIsNone(outcome["go_around"])
+        self.assertGreater(outcome["final_agl_ft"], 300.0)
+        self.assertLess(abs(outcome["final_lateral_m"]), 2.0 * RUNWAY.width_m)
+
+    def test_live_failure_reproduces_without_the_lift_law(self) -> None:
+        with mock.patch.object(
+            LandingProfileExecutor, "_measured_one_g_cas_kts", lambda self, aoa: None,
+        ):
+            outcome = fly_final_turn(live_entry(), primed(live_entry()))
+        self.assertIn("heading error", outcome["go_around"] or "")
+        self.assertGreater(outcome["maximum_aoa_deg"], 14.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

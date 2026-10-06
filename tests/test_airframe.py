@@ -76,14 +76,24 @@ class AirframeTests(unittest.TestCase):
         self.assertAlmostEqual(smoothed.north_mps, -6.0, delta=0.5)
         self.assertGreater(smoothed.gust_mps, 4.0)
 
-    def test_density_from_measured_ias_and_tas(self) -> None:
+    def test_density_from_ias_and_airspeed_through_the_air(self) -> None:
         estimator = AirframeEstimator()
-        # Kerman, 1,751 m: sigma about 0.84, so TAS about 9 % above IAS.
+        # Kerman, 1,751 m: sigma about 0.84, so TAS about 9 % above IAS. The
+        # jet flies north with a 10-m/s tailwind: DCS's "TAS" export is the
+        # 97.3-m/s inertial speed, but the air passes at 87.3 m/s.
         for step in range(100):
-            estimator.update(sample(step * 0.05, ias_mps=80.0, tas_mps=87.3, mach=0.27))
+            estimator.update(sample(
+                step * 0.05, ias_mps=80.0, tas_mps=97.3, mach=0.27,
+                velocity_mps=Vec3(97.3, 0.0, 0.0), wind_mps=Vec3(10.0, 0.0, 0.0),
+            ))
         self.assertAlmostEqual(estimator.density_ratio, (80.0 / 87.3) ** 2, places=3)
+        # Without the wind there is no true airspeed, so no density.
         estimator.reset()
-        estimator.update(sample(0.0, ias_mps=10.0, tas_mps=11.0))
+        estimator.update(sample(0.0, ias_mps=80.0, tas_mps=97.3, mach=0.27,
+                                velocity_mps=Vec3(97.3, 0.0, 0.0)))
+        self.assertIsNone(estimator.density_ratio)
+        estimator.update(sample(0.05, ias_mps=10.0, velocity_mps=Vec3(11.0, 0.0, 0.0),
+                                wind_mps=Vec3(0.0, 0.0, 0.0)))
         self.assertIsNone(estimator.density_ratio)
 
 

@@ -137,13 +137,31 @@ class Telemetry:
         return capacity * (self.fuel_internal + max(0.0, self.fuel_external or 0.0))
 
     @property
+    def true_airspeed_mps(self) -> float | None:
+        """Speed through the air: |velocity - wind| (export v3).
+
+        DCS's LoGetTrueAirSpeed is the inertial speed, not airspeed: live on
+        2026-10-06, (IAS/TAS)^2 equalled (IAS/ground speed)^2 and swung from
+        0.75 downwind to 1.30 into a 29-kt wind. Without the measured wind
+        there is no true airspeed.
+        """
+        if self.velocity_mps is None or self.wind_mps is None:
+            return None
+        velocity, wind = self.velocity_mps, self.wind_mps
+        return math.sqrt(
+            (velocity.x - wind.x) ** 2 + (velocity.y - wind.y) ** 2
+            + (velocity.z - wind.z) ** 2
+        )
+
+    @property
     def density_ratio(self) -> float | None:
-        """Measured sigma = (IAS / TAS)^2; CAS ~ IAS below Mach 0.5."""
-        if self.ias_mps is None or self.tas_mps is None:
+        """Measured sigma = (IAS / true airspeed)^2; CAS ~ IAS below Mach 0.5."""
+        airspeed = self.true_airspeed_mps
+        if self.ias_mps is None or airspeed is None:
             return None
-        if self.ias_mps < 30.0 or self.tas_mps < 30.0 or (self.mach or 0.0) > 0.5:
+        if self.ias_mps < 30.0 or airspeed < 30.0 or (self.mach or 0.0) > 0.5:
             return None
-        return (self.ias_mps / self.tas_mps) ** 2
+        return (self.ias_mps / airspeed) ** 2
 
     @property
     def occupied(self) -> bool:

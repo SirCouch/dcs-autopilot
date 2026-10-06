@@ -69,6 +69,8 @@ class ProtocolTests(unittest.TestCase):
             # As measured live: a fraction of internal capacity, tanks included.
             "fuel_kg": {"internal": 1.207, "external": 0},
             "wind_mps": {"x": -3, "y": 0, "z": 4},
+            # 110 m/s through the air; "tas_mps" is DCS's inertial speed.
+            "velocity_mps": {"x": 107, "y": 0, "z": 4},
             "pressure_mmhg": 620.5,
             "sideslip_raw": 0.5,
             "mech": {"gear": 1, "flaps": 0.5, "speedbrakes": 0.25, "wheelbrakes": 0},

@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from .airframe import KG_TO_LB, braking_deceleration_mps2
+from .airframe import KG_TO_LB, braking_deceleration_mps2, isa_density_ratio
 from .f16lt import (
     LANDING_WEIGHT_MAXIMUM_LB,
     LANDING_WEIGHT_MINIMUM_LB,
@@ -44,12 +44,6 @@ PATTERN_TERRAIN_CLEARANCE_FT = 1_000.0
 TERRAIN_PREFERENCE_FT = 300.0
 PARALLEL_RUNWAY_MAX_ANGLE_DEG = 10.0
 PARALLEL_RUNWAY_MIN_OFFSET_M = 100.0
-
-
-def isa_density_ratio(elevation_m: float) -> float:
-    """International Standard Atmosphere density ratio below 11 km."""
-
-    return max(0.05, 1.0 - 2.25577e-5 * elevation_m) ** 4.2559
 
 
 @dataclass(frozen=True, slots=True)
