@@ -44,8 +44,9 @@ class LandingRunnerTests(unittest.TestCase):
             "paused": True, "aircraft_present": True, "player_unit": "1", "reset_state": "idle",
         })
         order: list[str] = []
+        reply = self.practice_client.request.return_value
         self.practice_client.request.side_effect = (
-            lambda *args: order.append("practice request") or self.practice_client.request.return_value
+            lambda *args: order.append("practice request") or reply
         )
         session = Mock()
         session.practice_action.side_effect = lambda action: order.append(action) or {}
