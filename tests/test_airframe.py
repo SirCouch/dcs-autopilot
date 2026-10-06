@@ -6,6 +6,7 @@ import unittest
 from dcs_ai_pilot.airframe import (
     DEFAULT_LANDING_MASS_KG,
     F16_EMPTY_MASS_KG,
+    F16_INTERNAL_FUEL_KG,
     AirframeEstimator,
     WindSample,
     braking_deceleration_mps2,
@@ -27,13 +28,13 @@ class AirframeTests(unittest.TestCase):
             StoreItem(4, "Fuel tank 370 gal", 1), StoreItem(6, "Fuel tank 370 gal", 1),
             StoreItem(3, "AIM-120C", 1), StoreItem(5, "Mystery pod", 1),
         )
-        estimator.update(sample(1.0, fuel_internal_kg=3000.0, fuel_external_kg=2200.0,
+        estimator.update(sample(1.0, fuel_internal=5200.0 / F16_INTERNAL_FUEL_KG,
                                 stores=stores))
         expected = (F16_EMPTY_MASS_KG + 5200.0 + 2 * 85.7 + 2 * 140.0 + 161.5 + 250.0)
         self.assertAlmostEqual(estimator.gross_mass_kg, expected)
         self.assertEqual(estimator.stores_mass_kg[1], 1)
         # Packets between store lists keep the last list.
-        estimator.update(sample(1.05, fuel_internal_kg=2990.0, fuel_external_kg=2200.0))
+        estimator.update(sample(1.05, fuel_internal=5190.0 / F16_INTERNAL_FUEL_KG))
         self.assertAlmostEqual(estimator.gross_mass_kg, expected - 10.0)
         summary = estimator.summary(runway_heading_deg=128.0)
         self.assertEqual(summary["unrecognised_stores"], 1)

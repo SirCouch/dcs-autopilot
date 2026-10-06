@@ -215,8 +215,9 @@ def parse_telemetry(datagram: bytes) -> Telemetry:
         refueling_disconnect_supported=_optional_bool(
             payload.get("refueling_disconnect_supported"), "refueling_disconnect_supported"
         ),
-        fuel_internal_kg=_optional_number(fuel.get("internal"), "fuel_kg.internal"),
-        fuel_external_kg=_optional_number(fuel.get("external"), "fuel_kg.external"),
+        # The wire key says kg, but the values are LoGetEngineInfo fractions.
+        fuel_internal=_optional_number(fuel.get("internal"), "fuel_kg.internal"),
+        fuel_external=_optional_number(fuel.get("external"), "fuel_kg.external"),
         wind_mps=_optional_vec(payload.get("wind_mps"), "wind_mps"),
         pressure_mmhg=_optional_number(payload.get("pressure_mmhg"), "pressure_mmhg"),
         sideslip_raw=_optional_number(payload.get("sideslip_raw"), "sideslip_raw"),

@@ -84,6 +84,11 @@ class StoreItem:
     count: float
 
 
+# Internal fuel capacity (M_fuel_max), the unit of LoGetEngineInfo's fuel
+# fractions. Source: CoreMods/aircraft/F-16C/F-16C.lua.
+FUEL_CAPACITY_KG = {"F-16C_50": 3_249.0}
+
+
 @dataclass(frozen=True, slots=True)
 class Telemetry:
     sequence: int
@@ -108,9 +113,13 @@ class Telemetry:
     control_ack: ControlAck | None = None
     refueling_disconnect_supported: bool = False
     # Export v3: load, air and configuration. ``stores`` arrives once a second
-    # and is None on the packets in between, not "no stores".
-    fuel_internal_kg: float | None = None
-    fuel_external_kg: float | None = None
+    # and is None on the packets in between, not "no stores". Fuel is exactly
+    # as LoGetEngineInfo reports it: for the F-16C, total fuel as a fraction
+    # of internal capacity, drop tanks included in ``fuel_internal`` (live
+    # 2026-10-06: 1.207 with 1,625 kg internal plus two full 370-gal tanks;
+    # ``fuel_external`` read 0).
+    fuel_internal: float | None = None
+    fuel_external: float | None = None
     wind_mps: Vec3 | None = None
     pressure_mmhg: float | None = None
     sideslip_raw: float | None = None
@@ -121,9 +130,11 @@ class Telemetry:
 
     @property
     def fuel_kg(self) -> float | None:
-        if self.fuel_internal_kg is None:
+        """Fuel mass, for aircraft whose fuel capacity is known."""
+        capacity = FUEL_CAPACITY_KG.get(self.aircraft or "")
+        if self.fuel_internal is None or capacity is None:
             return None
-        return self.fuel_internal_kg + max(0.0, self.fuel_external_kg or 0.0)
+        return capacity * (self.fuel_internal + max(0.0, self.fuel_external or 0.0))
 
     @property
     def density_ratio(self) -> float | None:

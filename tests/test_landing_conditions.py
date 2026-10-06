@@ -103,8 +103,8 @@ class LoadTests(unittest.TestCase):
         # 1,050 m left at 120 kt. A 10,200-kg jet needs 833 m (3.3 m/s^2) and
         # keeps rolling; at 15,200 kg with tanks and missiles it needs
         # 1,115 m (2.2 m/s^2) and must brake now.
-        light = {"fuel_internal_kg": 1_200.0, "fuel_external_kg": 0.0, "stores": ()}
-        heavy = {"fuel_internal_kg": 3_249.0, "fuel_external_kg": 2_200.0,
+        light = {"fuel_internal": 1_200.0 / 3_249.0, "fuel_external": 0.0, "stores": ()}
+        heavy = {"fuel_internal": 5_449.0 / 3_249.0, "fuel_external": 0.0,
                  "stores": HEAVY_STORES}
         self.assertFalse(self.braking_at(**light))
         self.assertTrue(self.braking_at(**heavy))
@@ -112,7 +112,7 @@ class LoadTests(unittest.TestCase):
     def test_status_reports_the_measured_load(self) -> None:
         profile = LandingProfileExecutor(RUNWAY)
         profile.update(
-            flying(fuel_internal_kg=3_000.0, fuel_external_kg=2_000.0, stores=HEAVY_STORES),
+            flying(fuel_internal=5_000.0 / 3_249.0, fuel_external=0.0, stores=HEAVY_STORES),
             mission("FINAL"), dt=0.05,
         )
         airframe = profile.last_guidance.as_dict()["airframe"]
@@ -155,7 +155,7 @@ class WindTests(unittest.TestCase):
                 gust = 6.0 if gusty and step % 30 == 0 else 0.0
                 sample = replace(
                     flying(time_s=1.0 + step * 0.05, along_m=-2_000.0 + step * 4.0,
-                           agl_ft=350.0, fuel_internal_kg=2_500.0, fuel_external_kg=0.0,
+                           agl_ft=350.0, fuel_internal=2_500.0 / 3_249.0, fuel_external=0.0,
                            stores=()),
                     wind_mps=Vec3(-8.0 - gust, 0.0, 0.0),
                 )

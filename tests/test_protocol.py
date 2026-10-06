@@ -63,10 +63,11 @@ class ProtocolTests(unittest.TestCase):
     def test_v3_load_air_and_configuration_fields(self) -> None:
         base = {"source": "DCSAIPilot", "kind": "telemetry", "version": 3,
                 "sequence": 1, "model_time": 10.0, "ias_mps": 100.0, "tas_mps": 110.0,
-                "mach": 0.33}
+                "mach": 0.33, "aircraft": "F-16C_50"}
         packet = {
             **base,
-            "fuel_kg": {"internal": 2500.5, "external": 1100},
+            # As measured live: a fraction of internal capacity, tanks included.
+            "fuel_kg": {"internal": 1.207, "external": 0},
             "wind_mps": {"x": -3, "y": 0, "z": 4},
             "pressure_mmhg": 620.5,
             "sideslip_raw": 0.5,
@@ -75,13 +76,16 @@ class ProtocolTests(unittest.TestCase):
                         {"station": 4, "name": "Fuel tank 370 gal", "count": 1}],
         }
         sample = parse_telemetry(json.dumps(packet).encode())
-        self.assertAlmostEqual(sample.fuel_kg, 3600.5)
+        self.assertAlmostEqual(sample.fuel_kg, 1.207 * 3_249.0)
         self.assertEqual((sample.wind_mps.x, sample.wind_mps.z), (-3.0, 4.0))
         self.assertEqual(sample.pressure_mmhg, 620.5)
         self.assertEqual((sample.flaps, sample.speedbrakes, sample.wheelbrakes), (0.5, 0.25, 0.0))
         self.assertEqual([store.name for store in sample.stores], ["AIM-9M", "Fuel tank 370 gal"])
         self.assertAlmostEqual(sample.density_ratio, (100.0 / 110.0) ** 2)
-        self.assertEqual(sample.planner_payload()["fuel_kg"], 3600.5)
+        self.assertEqual(sample.planner_payload()["fuel_kg"], round(1.207 * 3_249.0, 1))
+        # No mass for an aircraft whose capacity (the fraction's unit) is unknown.
+        other = parse_telemetry(json.dumps({**packet, "aircraft": "FA-18C_hornet"}).encode())
+        self.assertIsNone(other.fuel_kg)
 
         # Packets between the once-a-second store lists, and v2 packets.
         between = parse_telemetry(json.dumps(base).encode())

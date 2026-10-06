@@ -429,8 +429,8 @@ class LandingProfileTests(unittest.TestCase):
                 state = FinalApproachEnergySimState(on_speed_kts)
                 for sequence in range(1_200):
                     sample = replace(
-                        state.telemetry(sequence), fuel_internal_kg=fuel_kg,
-                        fuel_external_kg=0.0, stores=(),
+                        state.telemetry(sequence), aircraft="F-16C_50",
+                        fuel_internal=fuel_kg / 3_249.0, fuel_external=0.0, stores=(),
                     )
                     command = profile.update(sample, mission("FINAL"), dt=0.05)
                     state.step(command, 0.05)

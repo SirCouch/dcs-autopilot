@@ -19,11 +19,11 @@ import math
 from collections import deque
 from dataclasses import dataclass
 
-from .models import StoreItem, Telemetry, Vec3
+from .models import FUEL_CAPACITY_KG, StoreItem, Telemetry, Vec3
 
 KG_TO_LB = 2.2046226218
 F16_EMPTY_MASS_KG = 9_026.0
-F16_INTERNAL_FUEL_KG = 3_249.0
+F16_INTERNAL_FUEL_KG = FUEL_CAPACITY_KG["F-16C_50"]
 F16_MAX_MASS_KG = 19_187.0
 
 # Braking is brake-torque limited (2 x 8,500 N·m / 0.352 m = 48 kN at the

@@ -96,7 +96,7 @@ class ConditionsFinalPlant:
             ias_mps=self.ias_mps, tas_mps=self.tas_mps, vertical_speed_mps=up,
             aoa_rad=math.radians(self.aoa_deg), mach=self.tas_mps / 335.0,
             agl_m=self.height_m, gear_nose=1.0, gear_left=1.0, gear_right=1.0,
-            fuel_internal_kg=self.mass_kg - F16_EMPTY_MASS_KG, fuel_external_kg=0.0,
+            fuel_internal=(self.mass_kg - F16_EMPTY_MASS_KG) / 3_249.0, fuel_external=0.0,
             stores=(), wind_mps=Vec3(north_wind, 0.0, east_wind),
         )
 
