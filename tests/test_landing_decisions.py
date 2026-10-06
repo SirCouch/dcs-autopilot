@@ -58,9 +58,34 @@ class GoAroundRuleTests(unittest.TestCase):
         self.assertIsNone(go_around_decision(facts(
             "ROLLOUT", remaining_runway_m=500.0, stopping_distance_m=1_800.0)))
 
+    def test_undershoot_goes_around_below_the_threshold_angle_floor(self) -> None:
+        # 2026-10-06 run 3, which touched down 1.2 km short: 296 ft at 1.65
+        # degrees, 140 ft at 1.11 degrees.
+        rule, reason = go_around_decision(facts(
+            "FINAL", height_above_runway_ft=296.0, threshold_glidepath_deg=1.65))
+        self.assertEqual(rule, "undershoot")
+        self.assertIn("1.75-degree floor", reason)
+        self.assertEqual(go_around_decision(facts(
+            "SHORT_FINAL", height_above_runway_ft=140.0, threshold_glidepath_deg=1.11))[0],
+            "undershoot")
+        # The lowest samples of the live landings pass.
+        for height, angle in ((450.0, 2.29), (200.0, 2.19), (90.0, 1.85)):
+            with self.subTest(height=height):
+                self.assertIsNone(go_around_decision(facts(
+                    "FINAL", height_above_runway_ft=height, threshold_glidepath_deg=angle)))
+        # Not in the turn, the flare (below 50 ft), above 500 ft, or without facts.
+        self.assertIsNone(go_around_decision(facts(
+            "SHORT_FINAL", height_above_runway_ft=40.0, threshold_glidepath_deg=1.0)))
+        self.assertIsNone(go_around_decision(facts(
+            "FINAL_TURN", height_above_runway_ft=296.0, threshold_glidepath_deg=1.0)))
+        self.assertIsNone(go_around_decision(facts(
+            "FINAL", height_above_runway_ft=600.0, threshold_glidepath_deg=1.0)))
+        self.assertIsNone(go_around_decision(facts("FINAL", threshold_glidepath_deg=1.0)))
+
     def test_rules_run_in_table_order_and_are_reported(self) -> None:
         self.assertEqual([rule.rule_id for rule in GO_AROUND_RULES],
-                         ["bounce", "upwind_after_final", "long_landing", "unstable_final"])
+                         ["bounce", "upwind_after_final", "long_landing", "undershoot",
+                          "unstable_final"])
         summary = rules_summary()
         self.assertEqual(len(summary), len(GO_AROUND_RULES))
         self.assertTrue(all(row["condition"] for row in summary))

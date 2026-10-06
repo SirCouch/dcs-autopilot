@@ -181,5 +181,58 @@ class ConditionsMatrixTests(unittest.TestCase):
                 self.assertLess(abs(result["lateral_100_m"]), 11.0)
 
 
+class LowFinalRecoveryTests(unittest.TestCase):
+    """2026-10-06 run 3 rolled out 80 ft low and touched down 1.2 km short."""
+
+    RUNWAY = Runway(
+        airbase="Al Dhafra AFB", designator="13", heading_deg=0.0, width_m=60.0,
+        length_m=3_475.8, threshold_x_m=0.0, threshold_y_m=16.0, threshold_z_m=0.0,
+    )
+
+    def low_plant(self, mass_kg: float, low_ft: float, fast_kts: float) -> ConditionsFinalPlant:
+        plant = ConditionsFinalPlant(
+            runway=self.RUNWAY, mass_kg=mass_kg, sigma=0.955, wind_north_kts=-24.0,
+            wind_east_kts=0.0, gust_kts=0.0, seed=7,
+        )
+        plant.along_m = -3_217.0
+        plant.height_m = math.tan(math.radians(2.5)) * 3_217.0 - low_ft * 0.3048
+        plant.ias_mps += fast_kts * KTS
+        plant.gamma = math.radians(-1.6)
+        return plant
+
+    def test_a_low_heavy_final_regains_the_path_before_the_flare(self) -> None:
+        for mass_kg, low_ft, fast_kts in ((13_830.0, 80.0, 9.0), (15_500.0, 120.0, 5.0),
+                                          (13_830.0, 80.0, -3.0)):
+            with self.subTest(mass=mass_kg, low=low_ft, fast=fast_kts):
+                plant = self.low_plant(mass_kg, low_ft, fast_kts)
+                profile = LandingProfileExecutor(self.RUNWAY)
+                low_at_150_ft = None
+                for sequence in range(2_000):
+                    height_ft = plant.height_m / 0.3048
+                    if height_ft <= 50.0:
+                        break
+                    phase = "SHORT_FINAL" if height_ft <= 150.0 else "FINAL"
+                    command = profile.update(plant.telemetry(sequence), mission(phase), dt=0.05)
+                    self.assertIsNone(profile.go_around_reason)
+                    if low_at_150_ft is None and height_ft <= 150.0:
+                        low_at_150_ft = profile.last_guidance.target_agl_ft - height_ft
+                    plant.step(command, 0.05)
+                self.assertLess(low_at_150_ft, 40.0)
+                # The flare starts where a 2.5-degree path from 50 ft would,
+                # not a kilometre short.
+                self.assertGreater(plant.along_m, -600.0)
+
+    def test_being_low_adds_power_at_the_same_airspeed(self) -> None:
+        def throttle(low_ft: float) -> float:
+            plant = self.low_plant(13_830.0, low_ft, 0.0)
+            profile = LandingProfileExecutor(self.RUNWAY)
+            command = None
+            for sequence in range(40):
+                command = profile.update(plant.telemetry(sequence), mission("FINAL"), dt=0.05)
+            return command.throttle
+
+        self.assertGreater(throttle(100.0), throttle(0.0) + 0.1)
+
+
 if __name__ == "__main__":
     unittest.main()

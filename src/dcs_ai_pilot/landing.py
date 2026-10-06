@@ -248,6 +248,25 @@ LANDING_THROTTLE_SPEED_GAIN = 0.025
 # already the slow trim loop, and two integrators would chase each other.
 LANDING_THROTTLE_INTEGRAL_GAIN = 0.0025
 LANDING_THROTTLE_INTEGRAL_ZONE_KTS = 8.0
+# The final-approach throttle holds total energy, not airspeed alone: height
+# below the glidepath counts as speed to add (V dV = g dh, about 16 ft per kt
+# at 180 KCAS). Live 2026-10-06 run 3 (30,500 lb, 24-kt headwind) sat 80-150
+# ft low at 13 degrees AoA while the speed-only throttle idled at 0.12-0.17,
+# because IAS was 1-9 kt fast, and touched down 1.2 km short.
+FINAL_ENERGY_HEIGHT_LIMIT_FT = 150.0
+# Path correction on final: descent angle = 2.5 + gain x (angle above the
+# threshold - 2.5). At gain 1.5 with a 1-degree floor, a jet 0.7 degrees low
+# 3 km out regained only 0.01 degree/s and was still low at the threshold;
+# gain 3 levels off when 0.83 degrees low and regains the path before the
+# flare (conditions plant: 80-120 ft low at 3.2 km, 28 ft at 150 ft). Above
+# the path the flown 1.5 stays: more there dove through the sink guard. The
+# low-side gain fades to 1.5 (and the floor to 1 degree) between 200 and
+# 100 ft, so the pitch handed to the flare is unchanged.
+FINAL_GLIDEPATH_LOW_CORRECTION_GAIN = 3.0
+FINAL_GLIDEPATH_HIGH_CORRECTION_GAIN = 1.5
+FINAL_GLIDEPATH_MIN_DESCENT_DEG = 0.0
+FINAL_GLIDEPATH_LOW_FADE_FT = (100.0, 200.0)
+FEET_PER_KT_PER_KT = 0.514444 * 0.514444 / 9.80665 / 0.3048
 # Approach speed adds half the measured gust amplitude, capped.
 FINAL_GUST_INCREMENT_FRACTION = 0.5
 FINAL_GUST_INCREMENT_MAX_KTS = 10.0
@@ -698,6 +717,12 @@ class LandingProfileExecutor:
                 unstable_final_reason=stability_failure,
                 remaining_runway_m=(
                     self.runway.length_m - geometry.along_m if geometry.along_m > 0.0 else None
+                ),
+                height_above_runway_ft=(
+                    gate_height_ft(self.runway, telemetry) if geometry.along_m < 0.0 else None
+                ),
+                threshold_glidepath_deg=(
+                    geometry.glidepath_deg if geometry.along_m < 0.0 else None
                 ),
                 stopping_distance_m=(
                     None if ground_speed_kts is None
@@ -2142,10 +2167,18 @@ class LandingProfileExecutor:
         # the grader changed FINAL_TURN -> FINAL. Bound the resulting sink rate
         # below the envelope guard while still allowing a high path to converge.
         glidepath_deg = guidance.geometry.glidepath_deg or FINAL_GLIDEPATH_DEG
+        path_gain, minimum_descent_deg = FINAL_GLIDEPATH_HIGH_CORRECTION_GAIN, 1.0
+        height_ft = gate_height_ft(self.runway, telemetry)
+        if glidepath_deg < FINAL_GLIDEPATH_DEG and height_ft is not None:
+            low, high = FINAL_GLIDEPATH_LOW_FADE_FT
+            strength = clamp((height_ft - low) / (high - low), 0.0, 1.0)
+            path_gain += strength * (
+                FINAL_GLIDEPATH_LOW_CORRECTION_GAIN - FINAL_GLIDEPATH_HIGH_CORRECTION_GAIN
+            )
+            minimum_descent_deg += strength * (FINAL_GLIDEPATH_MIN_DESCENT_DEG - 1.0)
         desired_descent_angle_deg = clamp(
-            FINAL_GLIDEPATH_DEG
-            + (glidepath_deg - FINAL_GLIDEPATH_DEG) * 1.5,
-            1.0,
+            FINAL_GLIDEPATH_DEG + (glidepath_deg - FINAL_GLIDEPATH_DEG) * path_gain,
+            minimum_descent_deg,
             6.5,
         )
         desired_vertical_speed = -ground_speed_mps * math.tan(
@@ -2176,14 +2209,20 @@ class LandingProfileExecutor:
         )
 
         ias_kts = telemetry.ias_kts or guidance.directive.airspeed_kts
-        speed_error_kts = guidance.directive.airspeed_kts - ias_kts
+        energy_error_kts = guidance.directive.airspeed_kts - ias_kts
+        if height_ft is not None and guidance.control_stage in {"FINAL", "SHORT_FINAL"}:
+            height_error_ft = clamp(
+                guidance.target_agl_ft - height_ft,
+                -FINAL_ENERGY_HEIGHT_LIMIT_FT, FINAL_ENERGY_HEIGHT_LIMIT_FT,
+            )
+            energy_error_kts += height_error_ft / (max(ias_kts, 100.0) * FEET_PER_KT_PER_KT)
         requested_throttle = self._final_throttle_pid.update(
-            speed_error_kts,
+            energy_error_kts,
             dt=max(dt, 1e-3),
             feedforward=LANDING_THROTTLE_TRIM,
             integrate=(
                 self._landing_weight_lb is not None
-                and abs(speed_error_kts) <= LANDING_THROTTLE_INTEGRAL_ZONE_KTS
+                and abs(energy_error_kts) <= LANDING_THROTTLE_INTEGRAL_ZONE_KTS
             ),
         )
         previous_pitch = (

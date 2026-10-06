@@ -52,6 +52,10 @@ LIFT_SAMPLE_LOAD_FACTOR = (0.8, 2.0)
 LIFT_SAMPLE_MIN_IAS_KTS = 120.0
 LIFT_SAMPLE_MIN_AGL_M = 15.0
 LIFT_RATIO_LIMITS = (0.85, 1.20)
+# IAS/true-airspeed density is trusted at low AoA only: live 2026-10-06 it
+# read 0.955 on the downwind (AoA 6-10) but climbed to 1.20 on final as AoA
+# rose to 15 degrees near the ground, where 30 C air cannot exceed 0.96.
+DENSITY_SAMPLE_MAX_AOA_DEG = 10.0
 
 UNKNOWN_STORE_MASS_KG = 250.0
 # Ordered: the first matching fragment wins.
@@ -167,6 +171,11 @@ class AirframeEstimator:
                 self._wind_history.popleft()
         self._update_lift_ratio(telemetry, dt)
         sigma = telemetry.density_ratio
+        if (
+            telemetry.aoa_rad is not None
+            and math.degrees(telemetry.aoa_rad) > DENSITY_SAMPLE_MAX_AOA_DEG
+        ):
+            sigma = None
         if sigma is not None and 0.2 < sigma < 1.5:
             if self._density_ratio is None or dt <= 0.0:
                 self._density_ratio = sigma if self._density_ratio is None else self._density_ratio

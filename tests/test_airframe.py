@@ -87,6 +87,14 @@ class AirframeTests(unittest.TestCase):
                 velocity_mps=Vec3(97.3, 0.0, 0.0), wind_mps=Vec3(10.0, 0.0, 0.0),
             ))
         self.assertAlmostEqual(estimator.density_ratio, (80.0 / 87.3) ** 2, places=3)
+        # High-AoA samples (final, flare) do not move it.
+        settled = estimator.density_ratio
+        for step in range(100, 200):
+            estimator.update(sample(
+                step * 0.05, ias_mps=95.0, tas_mps=97.3, mach=0.27, aoa_rad=math.radians(13.0),
+                velocity_mps=Vec3(97.3, 0.0, 0.0), wind_mps=Vec3(10.0, 0.0, 0.0),
+            ))
+        self.assertEqual(estimator.density_ratio, settled)
         # Without the wind there is no true airspeed, so no density.
         estimator.reset()
         estimator.update(sample(0.0, ias_mps=80.0, tas_mps=97.3, mach=0.27,
