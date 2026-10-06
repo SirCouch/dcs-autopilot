@@ -832,7 +832,9 @@ class LandingProfileExecutor:
                     -FINAL_TURN_ROLLOUT_LEAD_LIMIT_DEG,
                     FINAL_TURN_ROLLOUT_LEAD_LIMIT_DEG,
                 )
-                heading = (self.runway.heading_deg + intercept) % 360.0
+                heading = (
+                    self.runway.heading_deg + intercept + self._wind_correction_deg(telemetry)
+                ) % 360.0
                 target_aoa = FINAL_TURN_AOA_DEG
                 # AoA in bank cannot infer the wings-level landing speed. The
                 # 190-KCAS trial sustained the 14-degree AoA guard and lost
@@ -875,7 +877,9 @@ class LandingProfileExecutor:
                 -FINAL_CENTERLINE_INTERCEPT_LIMIT_DEG,
                 FINAL_CENTERLINE_INTERCEPT_LIMIT_DEG,
             )
-            heading = (self.runway.heading_deg + intercept) % 360.0
+            heading = (
+                self.runway.heading_deg + intercept + self._wind_correction_deg(telemetry)
+            ) % 360.0
             speed = self._final_approach_speed_target(telemetry, target_aoa)
             # Field-relative, not radar AGL: terrain under the jet must not move gates.
             height_ft = gate_height_ft(self.runway, telemetry)
@@ -1444,6 +1448,20 @@ class LandingProfileExecutor:
                 ) * 4.0
             return clamp(observed_target, 135.0, qualified_upper)
         return clamp(self._human_final_speed.median, 135.0, qualified_upper)
+
+    def _wind_correction_deg(self, telemetry: Telemetry) -> float:
+        """Crab angle that holds the runway track in the measured crosswind.
+
+        Without it the heading loop takes the crab out and only a standing
+        downwind offset builds enough centerline correction (33-40 m at 100 ft
+        in a 15-kt crosswind, conditions matrix).
+        """
+        wind = self.airframe.wind
+        airspeed = telemetry.tas_mps or telemetry.ias_mps
+        if wind is None or not airspeed or airspeed < 30.0:
+            return 0.0
+        _headwind, crosswind = wind.components_mps(self.runway.heading_deg)
+        return math.degrees(math.asin(clamp(crosswind / airspeed, -0.4, 0.4)))
 
     def _gust_increment_kts(self) -> float:
         wind = self.airframe.wind
