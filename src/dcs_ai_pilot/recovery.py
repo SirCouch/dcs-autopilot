@@ -46,8 +46,13 @@ LIVE_LOSS_MIRROR_SOURCE = "DCS export F16LT v0.3.0 phase mirror after live train
 # Airborne pattern phases in which the synchronized mirror may continue if the
 # optional trainer's state disappears. Ground phases keep their stricter
 # debrief handoff, and UPWIND keeps the trainer's go-around semantics.
+# Losing the trainer continues on the synchronized mirror in these phases.
+# On the wheels too: live 2026-10-08 run 8 released control at 112 kt on the
+# rollout when the trainer's state vanished, leaving the jet unsteered and
+# unbraked.
 LIVE_LOSS_CONTINUABLE_PHASES = frozenset({
     "ARMING", "INITIAL", "BREAK", "DOWNWIND", "PERCH", "FINAL_TURN", "FINAL", "SHORT_FINAL",
+    "TOUCHDOWN", "ROLLOUT",
 })
 
 
@@ -603,12 +608,14 @@ class RunwayRecoveryExecutor:
                     self._debrief_rollout_time_s = telemetry.model_time
             return live
         if self._live_state_seen and self._pattern_committed:
+            # DEBRIEF is the trainer's grade of a rollout still in progress.
+            current = "ROLLOUT" if self._current_phase == "DEBRIEF" else self._current_phase
             if (
-                self._current_phase in LIVE_LOSS_CONTINUABLE_PHASES
-                and self._phase_tracker.phase == self._current_phase
+                current in LIVE_LOSS_CONTINUABLE_PHASES
+                and self._phase_tracker.phase == current
             ):
                 # The trainer is an optional enrichment: the synchronized mirror
-                # continues this airborne pattern from the same phase.
+                # continues this pattern or rollout from the same phase.
                 self._phase_source = LIVE_LOSS_MIRROR_SOURCE
                 return self._mirrored_mission(telemetry, mission, advance=advance)
             raise ValueError(

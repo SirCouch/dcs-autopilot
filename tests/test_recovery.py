@@ -259,11 +259,15 @@ class RunwayRecoveryTests(unittest.TestCase):
                         ground_sample(sequence, model_time=223.0 + sequence * 0.1),
                         ground_mission("DEBRIEF"),
                     )
-            with self.assertRaisesRegex(ValueError, "live F16LT state disappeared"):
-                executor.update(ground_sample(), ground_mission("SEARCH"), dt=0.1)
-            # Retaining runway metadata during SEARCH must not request a takeoff.
-            with self.assertRaisesRegex(ValueError, "live F16LT state disappeared"):
-                executor.update(ground_sample(), live_mission("SEARCH"), dt=0.1)
+            # The trainer resetting mid-rollout continues the rollout on the
+            # mirror (live 2026-10-08 run 8 released control at 112 kt) and,
+            # retaining runway metadata during SEARCH, never requests a takeoff.
+            for search in (ground_mission("SEARCH"), live_mission("SEARCH")):
+                executor.update(ground_sample(), search, dt=0.1)
+                self.assertEqual(executor.current_phase, "ROLLOUT")
+                assert executor.last_guidance is not None
+                self.assertIn(executor.last_guidance.control_stage, {"ROLLOUT", "STOPPED"})
+                self.assertEqual(executor.last_guidance.phase_source, LIVE_LOSS_MIRROR_SOURCE)
 
         executor = primed_ground_rollout()
         self.assertIn(
@@ -272,8 +276,8 @@ class RunwayRecoveryTests(unittest.TestCase):
         )
         executor.reset()
         executor.update(ground_sample(), ground_mission("ROLLOUT"), dt=0.1)
-        with self.assertRaisesRegex(ValueError, "live F16LT state disappeared"):
-            executor.update(ground_sample(), ground_mission("SEARCH"), dt=0.1)
+        executor.update(ground_sample(), ground_mission("SEARCH"), dt=0.1)
+        self.assertEqual(executor.current_phase, "ROLLOUT")
 
     def test_startup_pitch_damping_reduces_lagged_flight_path_overshoot(self) -> None:
         """Exercise a delayed flight-path plant, not only a saved axis sample."""
@@ -441,6 +445,28 @@ class RunwayRecoveryTests(unittest.TestCase):
         # synchronized local mirror from the same phase instead of faulting.
         executor.update(sample, inactive_mission(2), dt=0.05)
         self.assertEqual(executor.current_phase, "INITIAL")
+        assert executor.last_guidance is not None
+        self.assertEqual(executor.last_guidance.phase_source, LIVE_LOSS_MIRROR_SOURCE)
+
+    def test_losing_the_trainer_on_the_rollout_keeps_steering_and_braking(self) -> None:
+        """Live 2026-10-08 run 8 released control at 112 kt when the trainer vanished."""
+        state = SimState(
+            heading_rad=RUNWAY.heading_rad,
+            altitude_m=RUNWAY.threshold_y_m + 2.0,
+            speed_mps=112.0 / MPS_TO_KNOTS,
+            north_m=RUNWAY.threshold_x_m + 1_400.0 * math.cos(RUNWAY.heading_rad),
+            east_m=RUNWAY.threshold_z_m + 1_400.0 * math.sin(RUNWAY.heading_rad),
+        )
+        executor = RunwayRecoveryExecutor(
+            RUNWAY, cruise_altitude_ft=1_500.0, runway_source="F16LT_API",
+            selection_basis="live test",
+        )
+        sample = replace(state.telemetry(1), agl_m=2.0, vertical_speed_mps=0.0)
+        executor.update(sample, live_mission("ROLLOUT"), dt=0.05)
+        self.assertEqual(executor.current_phase, "ROLLOUT")
+        executor.update(replace(sample, sequence=2, model_time=sample.model_time + 0.05),
+                        inactive_mission(2), dt=0.05)
+        self.assertEqual(executor.current_phase, "ROLLOUT")
         assert executor.last_guidance is not None
         self.assertEqual(executor.last_guidance.phase_source, LIVE_LOSS_MIRROR_SOURCE)
 
