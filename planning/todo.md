@@ -261,6 +261,18 @@ Evidence gathered first (2026-10-05):
     11.5, cap 12, later speed taper, bank relief when low) did not help on
     the plant. Open: a heavyweight procedure (extended pattern or straight-in
     above about 33,000 lb), as F-16 pilots fly heavy jets.
+  - runs 15-16, slot 6 light (24,300 lb): run 15 crossed the path at 300 ft
+    still 2.3 m/s too fast down, outside the trim's zone, and went around
+    on the undershoot rule at 92 ft (972f631: the trim learns sink errors to
+    3.5 m/s); run 16 LANDED AND STOPPED: final target 162 kt, touchdown
+    189 m, stopped at 2,211 m, 1,265 m left.
+  - runs 17-18, Lavan 11 (2,510 m, light, 10-kt crosswind): run 17 floated
+    1.1 km at the flare's 0.20 throttle and went around on the long-landing
+    rule (aab8282: idle when floating or fast); run 18 LANDED AND STOPPED:
+    touchdown 130 m (aim 301 m), brakes from 95 kt at 1,784 m, stopped at
+    2,089 m, 421 m left.
+  - Matrix: sea level heavy-ish in wind, high/hot, light, and short runway
+    with crosswind all landed and stopped; 35,000 lb heavy still open.
   - sea level, calm, light (baseline);
   - high field (Kerman 1,751 m or Shiraz 1,487 m);
   - headwind with gusts, and a crosswind;
