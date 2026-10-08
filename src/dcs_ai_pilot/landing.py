@@ -187,6 +187,11 @@ FINAL_APPROACH_MAX_SINK_MPS = 8.5
 FINAL_APPROACH_PITCH_TRIM_GAIN = 0.02
 FINAL_APPROACH_PITCH_TRIM_LIMITS = (-0.10, 0.25)
 FINAL_APPROACH_PITCH_TRIM_ZONE_MPS = 1.5
+# Sinking faster than asked is the undershoot direction, so the trim learns a
+# larger error there: live 2026-10-08 run 15 crossed the path at 300 ft still
+# 2.3 m/s too fast down, outside the 1.5 m/s zone, held 0.18-0.21 stick and
+# went around 70 ft low at 92 ft.
+FINAL_APPROACH_PITCH_TRIM_PULL_ZONE_MPS = 3.5
 FINAL_CENTERLINE_LOOKAHEAD_M = 400.0
 FINAL_CENTERLINE_INTERCEPT_LIMIT_DEG = 12.0
 FINAL_CENTERLINE_POSITION_GAIN = 3.0
@@ -2290,7 +2295,9 @@ class LandingProfileExecutor:
         vertical_speed_error = desired_vertical_speed - actual_vertical_speed
         if (
             requested_pitch == unclamped_pitch
-            and abs(vertical_speed_error) <= FINAL_APPROACH_PITCH_TRIM_ZONE_MPS
+            and -FINAL_APPROACH_PITCH_TRIM_ZONE_MPS
+            <= vertical_speed_error
+            <= FINAL_APPROACH_PITCH_TRIM_PULL_ZONE_MPS
         ):
             self._final_pitch_trim = clamp(
                 self._final_pitch_trim

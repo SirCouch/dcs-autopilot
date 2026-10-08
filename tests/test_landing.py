@@ -2593,6 +2593,24 @@ class LearnedFinalPitchTrimTests(unittest.TestCase):
         self.assertLess(marks[150], 8.0)
         self.assertLess(marks[100], 8.0)
 
+    def test_trim_learns_a_large_sink_error_but_not_a_large_climb_error(self) -> None:
+        """Live 2026-10-08 run 15 was 2.3 m/s too fast down, outside the old zone."""
+        def trim_after(vertical_speed_fpm: float) -> float:
+            runway = replace(RUNWAY, airbase="Al Dhafra AFB", designator="13",
+                             width_m=60.0, length_m=3_475.8)
+            profile = LandingProfileExecutor(runway, traffic_side="left")
+            plant = HeavyGearDownFinalPlant(
+                along_m=-2_000.0, height_ft=270.0, vertical_speed_fpm=vertical_speed_fpm,
+                speed_kts=167.0,
+            )
+            for _ in range(40):
+                profile.update(plant.telemetry(), mission("FINAL"), dt=0.05)
+                plant.time_s += 0.05
+            return profile._final_pitch_trim or 0.0
+
+        self.assertGreater(trim_after(-860.0), 0.03)
+        self.assertAlmostEqual(trim_after(500.0), 0.0)
+
     def test_on_path_final_stays_on_the_path(self) -> None:
         marks = self.low_by_ft(height_ft=461.0, vertical_speed_fpm=-800.0)
         # Proportional only: 23-25 ft low all the way down.
