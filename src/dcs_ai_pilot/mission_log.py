@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from threading import Event, Lock, Thread
 
 from .mission import MissionPacketError, MissionState, RunwayDirectory, parse_mission_state
 
@@ -122,3 +123,55 @@ class MissionLogSource:
                 continue
             self.last_error = None
         return latest
+
+
+class BackgroundMissionLog:
+    """Read dcs.log on a thread of its own; ``poll`` never touches the file.
+
+    Live 2026-10-08 a dcs.log read on the control thread took 125 ms and the
+    longest gap between commands reached 188 ms, against DCS's 250-ms command
+    lifetime. ``poll`` now hands over the newest relay state read here.
+    """
+
+    def __init__(self, source: MissionLogSource, interval_s: float = 0.2) -> None:
+        self.source = source
+        self.interval_s = interval_s
+        self.longest_read_s = 0.0
+        self._lock = Lock()
+        self._pending: MissionState | None = None
+        self._stop = Event()
+        self._thread = Thread(target=self._run, name="dcs-log-reader", daemon=True)
+        self._thread.start()
+
+    @property
+    def directory(self) -> RunwayDirectory:
+        return self.source.directory
+
+    @property
+    def last_error(self) -> str | None:
+        return self.source.last_error
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            started = time.monotonic()
+            try:
+                result = self.source.poll(received_at=started)
+            except Exception as exc:  # noqa: BLE001 - keep reading; report the error
+                self.source.last_error = str(exc)
+                result = None
+            self.longest_read_s = max(self.longest_read_s, time.monotonic() - started)
+            if result is not None:
+                with self._lock:
+                    self._pending = result
+            self._stop.wait(self.interval_s)
+
+    def poll(self, *, received_at: float | None = None) -> MissionState | None:
+        """The newest state read since the last call, or ``None``."""
+        del received_at  # The reader stamps each state when it reads the line.
+        with self._lock:
+            result, self._pending = self._pending, None
+        return result
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1.0)

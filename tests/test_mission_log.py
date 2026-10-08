@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
-from dcs_ai_pilot.mission_log import MissionLogSource
+from dcs_ai_pilot.mission_log import BackgroundMissionLog, MissionLogSource
 
 
 class MissionLogSourceTests(unittest.TestCase):
@@ -65,6 +66,57 @@ class MissionLogSourceTests(unittest.TestCase):
             assert reset is not None
             self.assertFalse(reset.active)
             self.assertEqual(reset.reason, "mission reloading")
+
+
+
+class BackgroundMissionLogTests(unittest.TestCase):
+    def test_a_slow_log_read_never_blocks_the_caller(self) -> None:
+        class SlowSource:
+            directory = None
+            last_error = None
+
+            def poll(self, *, received_at: float | None = None) -> str:
+                time.sleep(0.3)
+                return "state"
+
+        reader = BackgroundMissionLog(SlowSource(), interval_s=0.01)  # type: ignore[arg-type]
+        try:
+            started = time.monotonic()
+            reader.poll()
+            self.assertLess(time.monotonic() - started, 0.05)
+            deadline = time.monotonic() + 2.0
+            result = None
+            while result is None and time.monotonic() < deadline:
+                result = reader.poll()
+                time.sleep(0.02)
+            self.assertEqual(result, "state")
+            # Handed over once, then nothing new until the next read.
+            self.assertIsNone(reader.poll())
+            # Windows timers resolve about 15 ms: a 0.3 s sleep can read 0.297 s.
+            self.assertGreaterEqual(reader.longest_read_s, 0.25)
+        finally:
+            reader.close()
+
+    def test_relay_lines_arrive_through_the_reader(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_name:
+            log_path = Path(temporary_name) / "dcs.log"
+            log_path.write_text(
+                "2026 INFO SCRIPTING (Main): DCS_AI_PILOT_STATE|active=1|"
+                "version=0.3.0|phase=FINAL\n",
+                encoding="utf-8",
+            )
+            reader = BackgroundMissionLog(MissionLogSource([log_path]), interval_s=0.01)
+            try:
+                deadline = time.monotonic() + 2.0
+                state = None
+                while state is None and time.monotonic() < deadline:
+                    state = reader.poll()
+                    time.sleep(0.02)
+                self.assertIsNotNone(state)
+                assert state is not None
+                self.assertEqual(state.phase, "FINAL")
+            finally:
+                reader.close()
 
 
 if __name__ == "__main__":

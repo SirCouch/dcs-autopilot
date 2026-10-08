@@ -38,7 +38,7 @@ from .mission import (
     parse_mission_state,
     runway_situation,
 )
-from .mission_log import MissionLogSource
+from .mission_log import BackgroundMissionLog, MissionLogSource
 from .models import MPS_TO_KNOTS, AxisCommand, FlightDirective, Telemetry, Vec3
 from .practice import ACTIONS as PRACTICE_ACTIONS
 from .practice import PracticeClient
@@ -121,7 +121,7 @@ class FlightSession:
         config: RuntimeConfig | None = None,
         controller: FlightController | None = None,
         safety: SafetyGate | None = None,
-        mission_log_source: MissionLogSource | None = None,
+        mission_log_source: MissionLogSource | BackgroundMissionLog | None = None,
     ) -> None:
         self.config = config or RuntimeConfig()
         self.safety = safety or SafetyGate()
@@ -131,7 +131,7 @@ class FlightSession:
         self.controller = controller or FlightController(safety=self.safety)
         self._mission_log_source = mission_log_source
         if self._mission_log_source is None and self.config.mission_log_fallback:
-            self._mission_log_source = MissionLogSource()
+            self._mission_log_source = BackgroundMissionLog(MissionLogSource())
 
         self._lock = RLock()
         self._stop_event = Event()
@@ -1745,6 +1745,9 @@ class FlightSession:
                     for key, value in self._timing.items()
                 },
                 "max_gc_pause_ms": round(GC_TIMER.longest_s * 1000.0, 1),
+                "longest_log_read_ms": round(
+                    getattr(self._mission_log_source, "longest_read_s", 0.0) * 1000.0, 1,
+                ),
             },
             "armed": self._armed,
             "control_requested": bool(
