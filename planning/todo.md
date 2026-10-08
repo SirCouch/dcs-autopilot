@@ -226,8 +226,27 @@ Evidence gathered first (2026-10-05):
   5 Lavan 11 light). Runs so far (slot 1, 30,700 lb):
   - run 1: final-turn go-around (above);
   - run 2 (96279c3): learned lift 1.035, density 0.955, 209-kt downwind;
-    released on the downwind by a DCS hitch (ANTIFREEZE, sim rate 0.44x),
-    not by the pilot.
+    released on the downwind by a receiver-side stall (DCS ran 1x).
+  - run 3 (96279c3): final turn good, then 80-150 ft low on final; touched
+    down 1.2 km short (a97d982: undershoot go-around rule, energy throttle,
+    firmer low-side path correction).
+  - runs 4-5: arm refused / envelope at the 2,400-fpm air-start dive; the
+    reset-hook round trip moved before resume (1104bc8).
+  - runs 6-7: released by receiver-side stalls (0.63x; "command expired" at
+    140 ft in a go-around); run 7 went around on the undershoot rule at
+    157 ft, 45-80 ft low with the stick near its holding point.
+    Fixed: 3-s rate window (434dbb2), learned final pitch trim (2f0275f),
+    drain-to-newest and control timing (e9773d9), dcs.log read on its own
+    thread (b7ee565; its longest read then measured 312 ms).
+  - run 8 (2026-10-08): on centerline to touchdown, then weathervaned off the
+    runway (65 m at 112 kt, rudder capped at 0.25); fixed by crosswind
+    rollout steering (aae90e9) and rollout continuation if the trainer's
+    state vanishes (6878138).
+  - run 9: LANDED AND STOPPED. 30,446 lb measured, 11.9-kt head / 7.5-kt
+    cross at the field, final target 181 kt; FINAL at 386 ft 70 m off;
+    touchdown 33 m past the threshold at 153 kt ground speed; rollout within
+    1.9 m of centerline; brakes from 95 kt at 2,289 m; stopped at 2,650 m,
+    826 m left. Open: touchdown early (aim 305 m) and fast (11-degree target).
   - sea level, calm, light (baseline);
   - high field (Kerman 1,751 m or Shiraz 1,487 m);
   - headwind with gusts, and a crosswind;
