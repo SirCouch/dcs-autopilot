@@ -201,6 +201,26 @@ ROLLOUT_EARLY_BRAKE_MAX_KTS = 190.0
 ROLLOUT_BRAKE_DECEL_MPS2 = 2.5
 ROLLOUT_BRAKE_RESERVE_M = 200.0
 ROLLOUT_BRAKE_RESPONSE_S = 1.0
+# Rollout steering (no nosewheel steering in the bridge: rudder only). Live
+# 2026-10-08 run 8 (30,450 lb, 7 m/s wind from 32 degrees right of the
+# runway) weathervaned right after touchdown and left the 60-m runway at
+# 67 m with the old proportional rudder pinned at its 0.25 cap. Its trace
+# fits a rate-like ground yaw response: about 2.4 deg/s per unit of
+# unbalanced rudder at 150 kt, with 0.086 rudder balancing each degree of
+# crosswind sideslip. The law now opposes that sideslip directly, damps the
+# heading rate, learns the remaining trim, and may use full rudder; below
+# about 35 kt the crosswind would need nosewheel steering.
+ROLLOUT_WEATHERVANE_RUDDER_PER_DEG = 0.086
+ROLLOUT_HEADING_RUDDER_PER_DEG = 0.04
+ROLLOUT_LATERAL_INTERCEPT_DEG_PER_M = 0.1
+ROLLOUT_LATERAL_INTERCEPT_LIMIT_DEG = 4.0
+ROLLOUT_HEADING_RATE_DAMPING = 0.08
+ROLLOUT_RUDDER_TRIM_GAIN = 0.01
+ROLLOUT_RUDDER_TRIM_LIMIT = 0.5
+ROLLOUT_RUDDER_LIMIT = 1.0
+# Into-wind aileron keeps the upwind wing down on the rollout.
+ROLLOUT_INTO_WIND_ROLL_PER_DEG = 0.01
+ROLLOUT_INTO_WIND_ROLL_LIMIT = 0.15
 # Runway length shapes the landing, not only the break point.
 # - Aim point: 12 % of the runway, at most the grader's 1,000 ft and at least
 #   750 ft, so a short runway touches down earlier and keeps more pavement for
@@ -413,6 +433,9 @@ class LandingProfileExecutor:
         self._flare_pitch_command: float | None = None
         self._flare_trim_pitch: float | None = None
         self._rollout_rebound_unloading = False
+        self._rollout_rudder_trim = 0.0
+        self._rollout_last_heading: tuple[float, float] | None = None
+        self._rollout_heading_rate_deg_s = 0.0
         self._rollout_ground_since_s: float | None = None
         self._last_rollout_ground_time_s: float | None = None
         self._runway_braking_latched = False
@@ -614,6 +637,9 @@ class LandingProfileExecutor:
         self._flare_pitch_command = None
         self._flare_trim_pitch = None
         self._rollout_rebound_unloading = False
+        self._rollout_rudder_trim = 0.0
+        self._rollout_last_heading = None
+        self._rollout_heading_rate_deg_s = 0.0
         self._rollout_ground_since_s = None
         self._last_rollout_ground_time_s = None
         self._runway_braking_latched = False
@@ -2436,6 +2462,54 @@ class LandingProfileExecutor:
         # shrinking stopping-distance estimate must not make them chatter.
         return self._runway_braking_latched or self.runway.length_m - geometry.along_m <= required_m
 
+    def _rollout_steering(
+        self, telemetry: Telemetry, guidance: LandingGuidance, ground_speed_kts: float,
+    ) -> tuple[float, float]:
+        """Rudder and into-wind aileron that hold the centerline on the wheels."""
+        heading = telemetry.heading_deg or self.runway.heading_deg
+        previous = self._rollout_last_heading
+        dt = 0.0
+        if previous is not None:
+            dt = telemetry.model_time - previous[0]
+            if 0.0 < dt <= 0.5:
+                rate = angle_diff(heading, previous[1]) / dt
+                self._rollout_heading_rate_deg_s += dt / (0.3 + dt) * (
+                    rate - self._rollout_heading_rate_deg_s
+                )
+            else:
+                dt = 0.0
+        self._rollout_last_heading = (telemetry.model_time, heading)
+
+        speed_mps = max(ground_speed_kts / MPS_TO_KNOTS, 5.0)
+        sideslip_deg = 0.0
+        wind = self.airframe.wind
+        if wind is not None:
+            _headwind, crosswind_from_right = wind.components_mps(heading)
+            sideslip_deg = math.degrees(math.atan2(crosswind_from_right, speed_mps))
+        # Steer toward the centerline: a nose offset proportional to lateral.
+        heading_target = self.runway.heading_deg - clamp(
+            guidance.geometry.lateral_m * ROLLOUT_LATERAL_INTERCEPT_DEG_PER_M,
+            -ROLLOUT_LATERAL_INTERCEPT_LIMIT_DEG, ROLLOUT_LATERAL_INTERCEPT_LIMIT_DEG,
+        )
+        heading_error = angle_diff(heading, heading_target)
+        proportional = (
+            -sideslip_deg * ROLLOUT_WEATHERVANE_RUDDER_PER_DEG
+            - heading_error * ROLLOUT_HEADING_RUDDER_PER_DEG
+            - self._rollout_heading_rate_deg_s * ROLLOUT_HEADING_RATE_DAMPING
+        )
+        unclamped = proportional + self._rollout_rudder_trim
+        rudder = clamp(unclamped, -ROLLOUT_RUDDER_LIMIT, ROLLOUT_RUDDER_LIMIT)
+        if dt > 0.0 and rudder == unclamped:
+            self._rollout_rudder_trim = clamp(
+                self._rollout_rudder_trim - ROLLOUT_RUDDER_TRIM_GAIN * heading_error * dt,
+                -ROLLOUT_RUDDER_TRIM_LIMIT, ROLLOUT_RUDDER_TRIM_LIMIT,
+            )
+        into_wind_roll = clamp(
+            sideslip_deg * ROLLOUT_INTO_WIND_ROLL_PER_DEG,
+            -ROLLOUT_INTO_WIND_ROLL_LIMIT, ROLLOUT_INTO_WIND_ROLL_LIMIT,
+        )
+        return rudder, into_wind_roll
+
     def _rollout_command(
         self,
         telemetry: Telemetry,
@@ -2475,11 +2549,11 @@ class LandingProfileExecutor:
             # Returning it at the top of the rebound caused repeated rises.
             # The independent 20-ft airborne go-around latch remains active.
             pitch = min(pitch, 0.0)
-        heading_error = angle_diff(telemetry.heading_deg or 0.0, self.runway.heading_deg)
-        lateral = guidance.geometry.lateral_m
-        lateral_widths = lateral / self.runway.width_m
-        rudder = clamp(-heading_error * 0.015 - lateral_widths * 0.36, -0.25, 0.25)
-        roll = clamp(-math.radians(bank_deg) * 0.5, -0.1, 0.1)
+        rudder, into_wind_roll = self._rollout_steering(telemetry, guidance, ground_speed)
+        roll = clamp(
+            -math.radians(bank_deg) * 0.5 + into_wind_roll,
+            -0.1 - ROLLOUT_INTO_WIND_ROLL_LIMIT, 0.1 + ROLLOUT_INTO_WIND_ROLL_LIMIT,
+        )
         return AxisCommand(
             pitch=pitch,
             roll=roll,
