@@ -2619,6 +2619,26 @@ class LearnedFinalPitchTrimTests(unittest.TestCase):
             self.assertLess(abs(marks[mark]), 6.0, mark)
 
 
+class FlareFloatThrottleTests(unittest.TestCase):
+    def test_floating_or_fast_flare_goes_to_idle(self) -> None:
+        """Live 2026-10-08 run 17 floated 1.1 km at the flare's 0.20 throttle."""
+        profile = LandingProfileExecutor(RUNWAY, traffic_side="left")
+        profile._final_speed_kts = 162.0
+        base = AxisCommand(throttle=0.6)
+
+        def throttle(agl_ft: float, vs_fpm: float, ias_kts: float) -> float:
+            sample = telemetry(along_m=300.0, lateral_m=0.0, heading_deg=RUNWAY.heading_deg,
+                               ias_kts=ias_kts, agl_ft=agl_ft, vertical_speed_fpm=vs_fpm)
+            return profile._flare_throttle(sample, base, agl_ft)
+
+        # Descending normally through the flare: a little power stays.
+        self.assertAlmostEqual(throttle(40.0, -600.0, 162.0), 0.20)
+        self.assertAlmostEqual(throttle(12.0, -300.0, 162.0), 0.20)
+        # Hanging just above the wheels, or faster than the target: idle.
+        self.assertEqual(throttle(9.0, 0.0, 165.0), 0.0)
+        self.assertEqual(throttle(40.0, -600.0, 166.0), 0.0)
+
+
 class InitialLineUpTests(unittest.TestCase):
     def test_initial_steers_onto_centerline_before_the_break(self) -> None:
         """Live 2026-10-08 slot 2 broke 500 m right after holding runway heading."""

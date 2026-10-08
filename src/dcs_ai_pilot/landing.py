@@ -287,6 +287,14 @@ FLARE_VERTICAL_SPEED_GAIN = 0.18
 FLARE_ACCELERATION_LEAD_S = 0.40
 FLARE_PITCH_SLEW_PER_S = 0.30
 FLARE_WINGS_LEVEL_START_AGL_FT = 20.0
+# Idle in the flare when floating: faster than the approach target by this
+# much, or within this height and no longer descending. Live 2026-10-08 run
+# 17 (Lavan, 24,300 lb) held the flare's 0.20 throttle, hung 1-2 ft above the
+# wheels, accelerated 162 -> 174 KCAS in ground effect and floated 1.1 km
+# down a 2,510-m runway (a long-landing go-around).
+FLARE_IDLE_FAST_KTS = 3.0
+FLARE_FLOAT_AGL_FT = 15.0
+FLARE_FLOAT_SINK_MPS = -0.5
 LANDING_THROTTLE_TRIM = 0.35
 LANDING_THROTTLE_SPEED_GAIN = 0.025
 # Final-approach throttle is PI: the integral learns the trim today's weight,
@@ -2367,8 +2375,8 @@ class LandingProfileExecutor:
             elapsed = telemetry.model_time - previous_sample[0]
             if elapsed == 0.0 and self._flare_pitch_command is not None:
                 return replace(base, pitch=self._flare_pitch_command,
-                               throttle=min(base.throttle, 0.20), gear_down=True,
-                               wheel_brake=False)
+                               throttle=self._flare_throttle(telemetry, base, agl_ft),
+                               gear_down=True, wheel_brake=False)
             if 0.0 < elapsed <= 0.25:
                 acceleration = (descent - previous_sample[1]) / elapsed
                 self._flare_vertical_acceleration_mps2 += elapsed / (0.30 + elapsed) * (
@@ -2441,10 +2449,25 @@ class LandingProfileExecutor:
             pitch=pitch,
             roll=roll,
             rudder=rudder,
-            throttle=min(base.throttle, 0.20),
+            throttle=self._flare_throttle(telemetry, base, agl_ft),
             gear_down=True,
             wheel_brake=False,
         )
+
+    def _flare_throttle(self, telemetry: Telemetry, base: AxisCommand, agl_ft: float) -> float:
+        """A little power through the flare; idle once it is floating."""
+        target_kts = self._final_speed_kts
+        fast = (
+            target_kts is not None and telemetry.ias_kts is not None
+            and telemetry.ias_kts > target_kts + FLARE_IDLE_FAST_KTS
+        )
+        hanging = (
+            agl_ft < FLARE_FLOAT_AGL_FT
+            and (telemetry.vertical_speed_mps or 0.0) > FLARE_FLOAT_SINK_MPS
+        )
+        if fast or hanging:
+            return 0.0
+        return min(base.throttle, 0.20)
 
     def _settled_rollout_ground(self, telemetry: Telemetry, geometry: RunwayGeometry) -> bool:
         """Require a level, occupied-gear ground sample for earlier braking."""
