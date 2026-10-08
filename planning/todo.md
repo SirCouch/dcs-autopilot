@@ -271,8 +271,18 @@ Evidence gathered first (2026-10-05):
     rule (aab8282: idle when floating or fast); run 18 LANDED AND STOPPED:
     touchdown 130 m (aim 301 m), brakes from 95 kt at 1,784 m, stopped at
     2,089 m, 421 m left.
-  - Matrix: sea level heavy-ish in wind, high/hot, light, and short runway
-    with crosswind all landed and stopped; 35,000 lb heavy still open.
+  - runs 19-22: slot 1 regression LANDED AND STOPPED (run 19, 846 m left).
+    Slot 2 heavy (34,700 lb): cd7cb1c designs a heavy jet's turn at a lower
+    AoA (12.5 at 31,000 lb to 11.0 at 35,000); run 20 completed the turn but
+    accelerated into the 300-ft speed gate (51c7984: speed first when fast at
+    a normal AoA); run 21 went around on the undershoot floor while its path
+    reached the runway (7698548: the rule needs a short flight path above
+    150 ft); run 22 LANDED AND STOPPED: final target 193 kt, touchdown 65 m,
+    rollout within 16.7 m, brakes from 93 kt, 407 m left.
+  - Matrix COMPLETE: all five conditions (30,700 lb in wind, Kerman high/hot,
+    24,300 lb light, Lavan 2,510 m with crosswind, 34,700 lb heavy) landed
+    and stopped live. Still to re-fly with the last three changes: Kerman
+    and Lavan (interrupted 2026-10-08 when the user started a game).
   - sea level, calm, light (baseline);
   - high field (Kerman 1,751 m or Shiraz 1,487 m);
   - headwind with gusts, and a crosswind;
