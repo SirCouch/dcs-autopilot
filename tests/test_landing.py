@@ -4,7 +4,9 @@ import math
 import statistics
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
+import dcs_ai_pilot.landing as landing_module
 from dcs_ai_pilot.f16lt import (
     F16LTPhaseTracker,
     angle_diff,
@@ -2597,6 +2599,40 @@ class LearnedFinalPitchTrimTests(unittest.TestCase):
         self.assertLess(abs(marks[300]), 12.0)
         for mark in (150, 100):
             self.assertLess(abs(marks[mark]), 6.0, mark)
+
+
+class FinalTurnLowRolloutTrimTests(unittest.TestCase):
+    """Live 2026-10-08 Kerman: 155 ft below the turn target at -770 fpm, stick 0.15."""
+
+    def rollout_pitch(self, *, agl_ft: float, vertical_speed_fpm: float, hold: bool) -> float:
+        runway = replace(RUNWAY, airbase="Kerman", designator="16", width_m=45.0)
+        profile = LandingProfileExecutor(runway, traffic_side="left")
+        profile._downwind_established = True
+        profile._final_turn_rate_integral = 0.25
+        command = None
+        with patch.object(
+            landing_module, "FINAL_TURN_LOW_TRIM_HOLD_M", 15.0 if hold else 1.0e9,
+        ):
+            for sequence in range(20):
+                sample = replace(
+                    telemetry(along_m=-3_400.0, lateral_m=-100.0, heading_deg=4.0,
+                              ias_kts=184.0, agl_ft=agl_ft, pitch_deg=9.0, bank_deg=-8.0,
+                              aoa_deg=11.0, vertical_speed_fpm=vertical_speed_fpm),
+                    sequence=sequence, model_time=1.0 + sequence * 0.05,
+                )
+                command = profile.update(sample, mission("FINAL_TURN"), dt=0.05)
+        assert command is not None
+        return command.pitch
+
+    def test_low_and_sinking_rollout_keeps_the_learned_trim(self) -> None:
+        held = self.rollout_pitch(agl_ft=330.0, vertical_speed_fpm=-770.0, hold=True)
+        faded = self.rollout_pitch(agl_ft=330.0, vertical_speed_fpm=-770.0, hold=False)
+        self.assertGreater(held, faded + 0.15)
+
+    def test_on_or_above_the_schedule_still_fades_the_trim(self) -> None:
+        held = self.rollout_pitch(agl_ft=560.0, vertical_speed_fpm=-300.0, hold=True)
+        faded = self.rollout_pitch(agl_ft=560.0, vertical_speed_fpm=-300.0, hold=False)
+        self.assertAlmostEqual(held, faded)
 
 
 class FinalTurnRolloutFloorTests(unittest.TestCase):

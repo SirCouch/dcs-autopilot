@@ -113,6 +113,12 @@ FINAL_TURN_VERTICAL_ACCEL_PITCH_GAIN = 0.080
 FINAL_TURN_ANTICIPATED_BANK_PITCH_GAIN = 0.20
 FINAL_TURN_RATE_INTEGRAL_GAIN = 0.025
 FINAL_TURN_RATE_INTEGRAL_LIMIT = 0.35
+# The learned turn trim fades with bank on the roll-out so a jet on or above
+# the schedule cannot zoom (2026-10-04). Below the schedule by more than this
+# and sinking faster than asked, it keeps the whole trim: live 2026-10-08 at
+# Kerman rolled out 155 ft low at -770 fpm with the stick at its holding
+# point, and every 2026-10-06/08 pass entered FINAL 80-155 ft low.
+FINAL_TURN_LOW_TRIM_HOLD_M = 15.0
 FINAL_TURN_ENTRY_PRELOAD_HEADING_DEG = 168.0
 FINAL_TURN_ENTRY_BANK_LIMIT_DEG = 30.0
 FINAL_TURN_ENTRY_MIN_PITCH_COMMAND = 0.18
@@ -2060,6 +2066,12 @@ class LandingProfileExecutor:
             0.0,
             1.5,
         )
+        trim_fraction = trim_bank_fraction
+        if (
+            height_error_m > FINAL_TURN_LOW_TRIM_HOLD_M
+            and actual_vertical_speed < desired_vertical_speed
+        ):
+            trim_fraction = max(trim_fraction, 1.0)
         acceleration_correction = 0.0
         if actual_vertical_speed < desired_vertical_speed:
             acceleration_correction = clamp(
@@ -2116,7 +2128,7 @@ class LandingProfileExecutor:
             * FINAL_TURN_VERTICAL_SPEED_PITCH_GAIN
             + (desired_path_angle - actual_path_angle) * 0.5
             + bank_feedforward
-            + self._final_turn_rate_integral * trim_bank_fraction
+            + self._final_turn_rate_integral * trim_fraction
             + acceleration_correction,
             min_pitch,
             0.55,
