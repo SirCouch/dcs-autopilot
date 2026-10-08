@@ -164,6 +164,17 @@ FINAL_APPROACH_PITCH_RATE_DAMPING = 3.0
 # Largest sink the glidepath correction may ask for (about 1,670 fpm), leaving
 # room for overshoot below the 2,360-fpm envelope guard. It was 10.5 m/s.
 FINAL_APPROACH_MAX_SINK_MPS = 8.5
+# Learned pitch trim on final. Gear down the F-16 holds attitude at about
+# 0.15 + 0.029 (AoA - 12.3) stick (2026-10-04 fit), so the proportional loop
+# alone settled about 1.4 m/s short of its sink target: live 2026-10-06 runs
+# 3 and 7 drifted 45-150 ft below the path with the stick near 0.13-0.21.
+# An integral of the vertical-speed error, from zero at FINAL entry, removes
+# that offset over the final; it runs only while the command is unsaturated
+# and the error small, so it learns the offset, not the roll-out push-over.
+# Starting from zero keeps the flare's hand-off as flown.
+FINAL_APPROACH_PITCH_TRIM_GAIN = 0.02
+FINAL_APPROACH_PITCH_TRIM_LIMITS = (-0.10, 0.25)
+FINAL_APPROACH_PITCH_TRIM_ZONE_MPS = 1.5
 FINAL_CENTERLINE_LOOKAHEAD_M = 400.0
 FINAL_CENTERLINE_INTERCEPT_LIMIT_DEG = 12.0
 FINAL_CENTERLINE_POSITION_GAIN = 3.0
@@ -395,6 +406,7 @@ class LandingProfileExecutor:
         self._final_turn_vertical_acceleration_mps2 = 0.0
         self._final_turn_rate_integral = 0.0
         self._final_pitch_command: float | None = None
+        self._final_pitch_trim: float | None = None
         self._final_throttle_command: float | None = None
         self._last_flare_sample: tuple[float, float] | None = None
         self._flare_vertical_acceleration_mps2 = 0.0
@@ -595,6 +607,7 @@ class LandingProfileExecutor:
         self._final_turn_vertical_acceleration_mps2 = 0.0
         self._final_turn_rate_integral = 0.0
         self._final_pitch_command = None
+        self._final_pitch_trim = None
         self._final_throttle_command = None
         self._last_flare_sample = None
         self._flare_vertical_acceleration_mps2 = 0.0
@@ -2200,13 +2213,25 @@ class LandingProfileExecutor:
         )
         actual_path_angle = math.atan2(actual_vertical_speed, max(ground_speed_mps, 1.0))
         desired_path_angle = math.atan2(desired_vertical_speed, max(ground_speed_mps, 1.0))
-        requested_pitch = clamp(
+        proportional_pitch = (
             (desired_vertical_speed - actual_vertical_speed) * 0.08
             + (desired_path_angle - actual_path_angle) * 0.8
-            - self.controller.pitch_rate_rps * FINAL_APPROACH_PITCH_RATE_DAMPING,
-            -0.35,
-            0.55,
+            - self.controller.pitch_rate_rps * FINAL_APPROACH_PITCH_RATE_DAMPING
         )
+        if self._final_pitch_trim is None:
+            self._final_pitch_trim = 0.0
+        unclamped_pitch = self._final_pitch_trim + proportional_pitch
+        requested_pitch = clamp(unclamped_pitch, -0.35, 0.55)
+        vertical_speed_error = desired_vertical_speed - actual_vertical_speed
+        if (
+            requested_pitch == unclamped_pitch
+            and abs(vertical_speed_error) <= FINAL_APPROACH_PITCH_TRIM_ZONE_MPS
+        ):
+            self._final_pitch_trim = clamp(
+                self._final_pitch_trim
+                + FINAL_APPROACH_PITCH_TRIM_GAIN * vertical_speed_error * max(dt, 0.0),
+                *FINAL_APPROACH_PITCH_TRIM_LIMITS,
+            )
 
         ias_kts = telemetry.ias_kts or guidance.directive.airspeed_kts
         energy_error_kts = guidance.directive.airspeed_kts - ias_kts

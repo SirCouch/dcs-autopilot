@@ -2553,6 +2553,52 @@ class GearDownFinalApproachTests(unittest.TestCase):
         self.assertGreater(min(samples), -2_150.0)
 
 
+class HeavyGearDownFinalPlant(GearDownFinalPlant):
+    """The 2026-10-06 heavy final: 30,500 lb at 180-189 KCAS flew 11-12 degrees AoA.
+
+    There the stick that holds attitude is about 0.1, so a proportional path
+    loop settles below the glidepath.
+    """
+
+    LEVEL_AOA_DEG = 10.8
+
+
+class LearnedFinalPitchTrimTests(unittest.TestCase):
+    def low_by_ft(self, *, height_ft: float, vertical_speed_fpm: float) -> dict[int, float]:
+        runway = replace(RUNWAY, airbase="Al Dhafra AFB", designator="13",
+                         width_m=60.0, length_m=3_475.8)
+        profile = LandingProfileExecutor(runway, traffic_side="left")
+        plant = HeavyGearDownFinalPlant(
+            along_m=-3_213.0, height_ft=height_ft,
+            vertical_speed_fpm=vertical_speed_fpm, speed_kts=182.0,
+        )
+        marks: dict[int, float] = {}
+        while plant.height_m > 90.0 * 0.3048:
+            height = plant.height_m / 0.3048
+            phase = "SHORT_FINAL" if height <= 150.0 else "FINAL"
+            command = profile.update(plant.telemetry(), mission(phase), dt=0.05)
+            self.assertIsNone(profile.go_around_reason)
+            for mark in (300, 150, 100):
+                if mark not in marks and height <= mark:
+                    marks[mark] = profile.last_guidance.target_agl_ft - height
+            plant.step(command.pitch, 0.05)
+        return marks
+
+    def test_run_7_entry_regains_the_path_instead_of_drifting_low(self) -> None:
+        """FINAL at 381 ft, 80 ft low, -463 fpm (live 2026-10-06 run 7)."""
+        marks = self.low_by_ft(height_ft=381.0, vertical_speed_fpm=-463.0)
+        # Proportional only: 27 ft low at 150 ft and 25 ft at 100 ft.
+        self.assertLess(marks[150], 8.0)
+        self.assertLess(marks[100], 8.0)
+
+    def test_on_path_final_stays_on_the_path(self) -> None:
+        marks = self.low_by_ft(height_ft=461.0, vertical_speed_fpm=-800.0)
+        # Proportional only: 23-25 ft low all the way down.
+        self.assertLess(abs(marks[300]), 12.0)
+        for mark in (150, 100):
+            self.assertLess(abs(marks[mark]), 6.0, mark)
+
+
 class FinalTurnRolloutFloorTests(unittest.TestCase):
     def rollout_command(self, bank_deg: float) -> AxisCommand:
         """Above target and climbing on the roll-out, the vertical terms push."""
