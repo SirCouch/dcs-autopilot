@@ -247,6 +247,20 @@ Evidence gathered first (2026-10-05):
     touchdown 33 m past the threshold at 153 kt ground speed; rollout within
     1.9 m of centerline; brakes from 95 kt at 2,289 m; stopped at 2,650 m,
     826 m left. Open: touchdown early (aim 305 m) and fast (11-degree target).
+  - runs 10-12, Kerman 16 (1,751 m, 30 C, density 0.81 measured; spacing
+    widened to 1.67 NM by itself): run 10 rolled out of the final turn 155 ft
+    low and went around correctly on the undershoot rule (2e0acb4 keeps the
+    turn trim when low); run 11 released in the air-start dive (1e999cf
+    density-scales the recovery guard and allows the arm transient); run 12
+    LANDED AND STOPPED: touchdown 270 m (aim 305), rollout within 7.4 m,
+    brakes from 97 kt, 394 m left of 3,652 m.
+  - runs 13-14, slot 2 (34,991 lb measured): run 13 sank out of the break at
+    the AoA limit (c5d029a caps break bank by lift and lines up the initial);
+    run 14 flew the final turn at the lift cap with the stick saturated and
+    reached 500 ft 39 degrees short (go-around). Offline variants (design AoA
+    11.5, cap 12, later speed taper, bank relief when low) did not help on
+    the plant. Open: a heavyweight procedure (extended pattern or straight-in
+    above about 33,000 lb), as F-16 pilots fly heavy jets.
   - sea level, calm, light (baseline);
   - high field (Kerman 1,751 m or Shiraz 1,487 m);
   - headwind with gusts, and a crosswind;
