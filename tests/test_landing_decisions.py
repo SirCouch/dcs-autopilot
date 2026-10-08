@@ -61,8 +61,10 @@ class GoAroundRuleTests(unittest.TestCase):
     def test_undershoot_goes_around_below_the_threshold_angle_floor(self) -> None:
         # 2026-10-06 run 3, which touched down 1.2 km short: 296 ft at 1.65
         # degrees, 140 ft at 1.11 degrees.
+        # Its path (-900 fpm at 164 kt) met the runway level 974 m short.
         rule, reason = go_around_decision(facts(
-            "FINAL", height_above_runway_ft=296.0, threshold_glidepath_deg=1.65))
+            "FINAL", height_above_runway_ft=296.0, threshold_glidepath_deg=1.65,
+            predicted_touchdown_along_m=-974.0))
         self.assertEqual(rule, "undershoot")
         self.assertIn("1.75-degree floor", reason)
         self.assertEqual(go_around_decision(facts(
@@ -73,6 +75,19 @@ class GoAroundRuleTests(unittest.TestCase):
             with self.subTest(height=height):
                 self.assertIsNone(go_around_decision(facts(
                     "FINAL", height_above_runway_ft=height, threshold_glidepath_deg=angle)))
+        # Above 150 ft a path that still reaches the runway is a correction:
+        # 2026-10-08 run 21 at 300 ft, 1.71 degrees, touching down 30 m past.
+        self.assertIsNone(go_around_decision(facts(
+            "FINAL", height_above_runway_ft=300.0, threshold_glidepath_deg=1.71,
+            predicted_touchdown_along_m=30.0)))
+        # Heading 1 km short (run 10) still goes around; below 150 ft the floor
+        # decides whatever the path.
+        self.assertEqual(go_around_decision(facts(
+            "FINAL", height_above_runway_ft=300.0, threshold_glidepath_deg=1.59,
+            predicted_touchdown_along_m=-1_010.0))[0], "undershoot")
+        self.assertEqual(go_around_decision(facts(
+            "SHORT_FINAL", height_above_runway_ft=92.0, threshold_glidepath_deg=1.49,
+            predicted_touchdown_along_m=200.0))[0], "undershoot")
         # Not in the turn, the flare (below 50 ft), above 500 ft, or without facts.
         self.assertIsNone(go_around_decision(facts(
             "SHORT_FINAL", height_above_runway_ft=40.0, threshold_glidepath_deg=1.0)))

@@ -30,6 +30,12 @@ UNDERSHOOT_FLOORS_DEG: tuple[tuple[float, float], ...] = (
     (150.0, 1.5), (300.0, 1.75), (500.0, 1.5),
 )
 UNDERSHOOT_MIN_HEIGHT_FT = 50.0
+# Above this height a low jet whose current flight path still reaches the
+# runway is correcting, not landing short: live 2026-10-08 run 21 (35,000
+# lb) was 1.71 degrees above the threshold at 300 ft, 3 km out, on a path
+# that touched down 30 m past it. Runs 3 and 10, which went around rightly,
+# were heading 0.97-1.0 km short. Below it the floor alone decides.
+UNDERSHOOT_TRAJECTORY_MIN_HEIGHT_FT = 150.0
 
 
 def undershoot_floor_deg(height_ft: float) -> float | None:
@@ -57,6 +63,9 @@ class LandingFacts:
     # the jet above the threshold.
     height_above_runway_ft: float | None = None
     threshold_glidepath_deg: float | None = None
+    # Where the current flight path meets the runway elevation (along-runway
+    # metres; None when level or climbing).
+    predicted_touchdown_along_m: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +109,12 @@ def _undershoot(facts: LandingFacts) -> str | None:
     if height is None or angle is None:
         return None
     floor = undershoot_floor_deg(height)
+    if (
+        height >= UNDERSHOOT_TRAJECTORY_MIN_HEIGHT_FT
+        and (facts.predicted_touchdown_along_m is None
+             or facts.predicted_touchdown_along_m >= 0.0)
+    ):
+        return None
     if floor is not None and angle < floor:
         return (
             f"landing short at {height:.0f} ft: {angle:.2f} degrees above the "

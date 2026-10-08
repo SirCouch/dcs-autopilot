@@ -2639,6 +2639,18 @@ class FlareFloatThrottleTests(unittest.TestCase):
         self.assertEqual(throttle(40.0, -600.0, 166.0), 0.0)
 
 
+class PredictedTouchdownTests(unittest.TestCase):
+    def test_flight_path_meets_the_runway_where_run_21_was_heading(self) -> None:
+        profile = LandingProfileExecutor(RUNWAY, traffic_side="left")
+        sample = telemetry(along_m=-3_021.0, lateral_m=0.0, heading_deg=RUNWAY.heading_deg,
+                           ias_kts=172.0, agl_ft=300.0, vertical_speed_fpm=-508.0)
+        geometry = runway_geometry(RUNWAY, sample)
+        self.assertAlmostEqual(profile._predicted_touchdown_along_m(sample, geometry), 30.0,
+                               delta=40.0)
+        level = replace(sample, vertical_speed_mps=0.0)
+        self.assertIsNone(profile._predicted_touchdown_along_m(level, geometry))
+
+
 class InitialLineUpTests(unittest.TestCase):
     def test_initial_steers_onto_centerline_before_the_break(self) -> None:
         """Live 2026-10-08 slot 2 broke 500 m right after holding runway heading."""

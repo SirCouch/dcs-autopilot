@@ -800,6 +800,9 @@ class LandingProfileExecutor:
                 threshold_glidepath_deg=(
                     geometry.glidepath_deg if geometry.along_m < 0.0 else None
                 ),
+                predicted_touchdown_along_m=self._predicted_touchdown_along_m(
+                    telemetry, geometry,
+                ),
                 stopping_distance_m=(
                     None if ground_speed_kts is None
                     else stopping_distance_m(
@@ -1445,6 +1448,21 @@ class LandingProfileExecutor:
             return 0.0
         _headwind, crosswind_from_right = wind.components_mps(self.runway.heading_deg)
         return -self.side * crosswind_from_right
+
+    def _predicted_touchdown_along_m(
+        self, telemetry: Telemetry, geometry: RunwayGeometry,
+    ) -> float | None:
+        """Along-runway point where the current flight path meets the runway."""
+        height_ft = gate_height_ft(self.runway, telemetry)
+        vertical_speed = telemetry.vertical_speed_mps
+        ground_speed_kts = telemetry.ground_speed_kts
+        if (
+            height_ft is None or vertical_speed is None or ground_speed_kts is None
+            or vertical_speed > -0.1 or ground_speed_kts < 30.0
+        ):
+            return None
+        time_to_ground_s = height_ft * FEET_TO_METERS / -vertical_speed
+        return geometry.along_m + ground_speed_kts / MPS_TO_KNOTS * time_to_ground_s
 
     def _measured_one_g_cas_kts(self, aoa_deg: float) -> float | None:
         """1-g CAS at an AoA from the measured weight, else None.
