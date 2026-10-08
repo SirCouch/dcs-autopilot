@@ -316,6 +316,12 @@ LANDING_THROTTLE_INTEGRAL_ZONE_KTS = 8.0
 # ft low at 13 degrees AoA while the speed-only throttle idled at 0.12-0.17,
 # because IAS was 1-9 kt fast, and touched down 1.2 km short.
 FINAL_ENERGY_HEIGHT_LIMIT_FT = 150.0
+# Fast below this AoA, the stick can still trade the extra speed for height,
+# so the throttle works on speed alone: live 2026-10-08 run 20 (35,000 lb,
+# AoA 11) entered FINAL 109 ft low and 6 kt fast, the height term raised the
+# throttle 0.28 -> 0.45, and it reached the 300-ft speed gate 11 kt fast. At
+# the AoA limit (run 3, 12.5-13.5 degrees) only thrust can stop the sink.
+FINAL_ENERGY_HEIGHT_MIN_AOA_DEG = 12.5
 # Path correction on final: descent angle = 2.5 + gain x (angle above the
 # threshold - 2.5). At gain 1.5 with a 1-degree floor, a jet 0.7 degrees low
 # 3 km out regained only 0.01 degree/s and was still low at the threshold;
@@ -2332,7 +2338,15 @@ class LandingProfileExecutor:
 
         ias_kts = telemetry.ias_kts or guidance.directive.airspeed_kts
         energy_error_kts = guidance.directive.airspeed_kts - ias_kts
-        if height_ft is not None and guidance.control_stage in {"FINAL", "SHORT_FINAL"}:
+        speed_priority = (
+            energy_error_kts < 0.0
+            and telemetry.aoa_rad is not None
+            and math.degrees(telemetry.aoa_rad) < FINAL_ENERGY_HEIGHT_MIN_AOA_DEG
+        )
+        if (
+            height_ft is not None and guidance.control_stage in {"FINAL", "SHORT_FINAL"}
+            and not speed_priority
+        ):
             height_error_ft = clamp(
                 guidance.target_agl_ft - height_ft,
                 -FINAL_ENERGY_HEIGHT_LIMIT_FT, FINAL_ENERGY_HEIGHT_LIMIT_FT,

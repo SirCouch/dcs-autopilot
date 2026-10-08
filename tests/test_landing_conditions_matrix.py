@@ -224,7 +224,8 @@ class LowFinalRecoveryTests(unittest.TestCase):
 
     def test_being_low_adds_power_at_the_same_airspeed(self) -> None:
         def throttle(low_ft: float) -> float:
-            plant = self.low_plant(13_830.0, low_ft, 0.0)
+            # The plant starts 5 kt above on-speed; fly exactly on speed.
+            plant = self.low_plant(13_830.0, low_ft, -5.0)
             profile = LandingProfileExecutor(self.RUNWAY)
             command = None
             for sequence in range(40):
@@ -232,6 +233,18 @@ class LowFinalRecoveryTests(unittest.TestCase):
             return command.throttle
 
         self.assertGreater(throttle(100.0), throttle(0.0) + 0.1)
+
+    def test_fast_at_normal_aoa_slows_down_before_adding_power_for_height(self) -> None:
+        """Live 2026-10-08 run 20: 109 ft low and 6 kt fast at AoA 11 sped up to the gate."""
+        def throttle(low_ft: float, fast_kts: float) -> float:
+            plant = self.low_plant(15_800.0, low_ft, fast_kts)
+            profile = LandingProfileExecutor(self.RUNWAY)
+            command = None
+            for sequence in range(40):
+                command = profile.update(plant.telemetry(sequence), mission("FINAL"), dt=0.05)
+            return command.throttle
+
+        self.assertLessEqual(throttle(109.0, 6.0), throttle(0.0, 6.0) + 0.01)
 
 
 if __name__ == "__main__":
