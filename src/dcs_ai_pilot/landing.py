@@ -1436,10 +1436,12 @@ class LandingProfileExecutor:
         return self.airframe.one_g_cas_kts(weight_lb, aoa_deg)
 
     def _turn_lift_bank_limit_deg(
-        self, telemetry: Telemetry, aoa_limit_deg: float = FINAL_TURN_LIFT_LIMIT_AOA_DEG,
+        self, telemetry: Telemetry, aoa_limit_deg: float | None = None,
     ) -> float | None:
         """Steepest level bank the wing holds at the AoA limit and this CAS."""
-        one_g = self._measured_one_g_cas_kts(aoa_limit_deg)
+        one_g = self._measured_one_g_cas_kts(
+            FINAL_TURN_LIFT_LIMIT_AOA_DEG if aoa_limit_deg is None else aoa_limit_deg,
+        )
         if one_g is None or telemetry.ias_kts is None:
             return None
         load = (telemetry.ias_kts / one_g) ** 2
