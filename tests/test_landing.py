@@ -899,7 +899,14 @@ class LandingProfileTests(unittest.TestCase):
             telemetry(along_m=1_500, lateral_m=-300, heading_deg=45, ias_kts=300),
             mission("BREAK"),
         )
-        self.assertAlmostEqual(break_turn.directive.heading_deg, 190.0)
+        # 45 degrees the wrong way: the shorter way to 190 is right, onto the
+        # wrong side of the runway; the break keeps turning left.
+        self.assertAlmostEqual(break_turn.directive.heading_deg, 285.0)
+        on_way = profile.guidance(
+            telemetry(along_m=1_500, lateral_m=-300, heading_deg=315, ias_kts=300),
+            mission("BREAK"),
+        )
+        self.assertAlmostEqual(on_way.directive.heading_deg, 190.0)
         self.assertAlmostEqual(break_turn.max_bank_deg, 70.53, delta=0.1)
 
         downwind = profile.guidance(
@@ -2673,6 +2680,41 @@ class InitialLineUpTests(unittest.TestCase):
         self.assertAlmostEqual(
             angle_diff(on_line.directive.heading_deg, RUNWAY.heading_deg), 0.0, delta=0.5,
         )
+
+
+class TrafficDirectionTurnTests(unittest.TestCase):
+    """Live 2026-10-08: right traffic needed 185 degrees right and turned left."""
+
+    def final_turn(self, side: str, heading_deg: float, wind: Vec3) -> float:
+        profile = LandingProfileExecutor(RUNWAY, traffic_side=side)
+        profile._downwind_established = True
+        lateral = 3_100.0 if side == "right" else -3_100.0
+        sample = replace(
+            telemetry(along_m=-3_240.0, lateral_m=lateral, heading_deg=heading_deg,
+                      ias_kts=231.0, agl_ft=1_260.0),
+            wind_mps=wind,
+        )
+        profile.airframe.update(sample)
+        guidance = profile.guidance(sample, mission("FINAL_TURN"))
+        self.assertEqual(guidance.control_stage, "FINAL_TURN")
+        return angle_diff(guidance.directive.heading_deg, heading_deg)
+
+    def test_final_turn_goes_the_traffic_way_past_180_degrees(self) -> None:
+        # Crosswind from the right of runway 01 (air moving west), crabbed
+        # downwind 10 degrees left of the reciprocal: 190 degrees to go right.
+        from_right = Vec3(0.0, 0.0, -8.0)
+        self.assertGreater(self.final_turn("right", 170.0, from_right), 0.0)
+        # Mirrored: left traffic, wind from the left, 190 degrees to go left.
+        self.assertLess(self.final_turn("left", 190.0, Vec3(0.0, 0.0, 8.0)), 0.0)
+        # A normal turn is unchanged: left traffic, 170 degrees to go left.
+        self.assertLess(self.final_turn("left", 170.0, from_right), 0.0)
+
+    def test_a_small_overshoot_may_still_be_taken_back(self) -> None:
+        profile = LandingProfileExecutor(RUNWAY, traffic_side="right")
+        sample = telemetry(along_m=-2_000.0, lateral_m=50.0, heading_deg=20.0)
+        self.assertEqual(profile._traffic_direction_heading(sample, 0.0), 0.0)
+        # 200 degrees still to turn the traffic way: lead it, never reverse.
+        self.assertAlmostEqual(profile._traffic_direction_heading(sample, 220.0), 140.0)
 
 
 class FinalTurnLowRolloutTrimTests(unittest.TestCase):

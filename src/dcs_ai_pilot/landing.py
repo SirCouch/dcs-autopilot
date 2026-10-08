@@ -182,6 +182,16 @@ FINAL_APPROACH_HEADING_BANK_GAIN = 3.5
 # gain scales with true airspeed for a 6-s time constant at any speed or
 # density altitude, within the final approach's live-flown 3.5.
 COURSE_HOLD_TIME_CONSTANT_S = 6.0
+# Pattern turns go the traffic way. The controller turns the shorter way, and
+# with both legs crabbed the downwind-to-final turn can exceed 180 degrees:
+# live 2026-10-08, right traffic at Al Dhafra (wind from 32 degrees right of
+# runway 13) needed 185 degrees right, turned left, and reached the threshold
+# 8 km wide. When more than 180 degrees remain the traffic way, the command
+# leads the heading by TRAFFIC_TURN_LEAD_DEG in that direction; an overshoot
+# of less than TRAFFIC_TURN_REVERSAL_DEG may still be taken back.
+TRAFFIC_TURN_LEAD_DEG = 120.0
+TRAFFIC_TURN_REVERSAL_DEG = 45.0
+TRAFFIC_TURN_STAGES = frozenset({"BREAK_ENTRY", "CLOSED_BREAK_ENTRY", "BREAK", "FINAL_TURN"})
 COURSE_HOLD_STAGES = frozenset({"INITIAL_CAPTURE", "INITIAL"})
 # Final-approach vertical loop: largest vertical-speed reduction asked for at
 # once, and stick per rad/s of pitch-attitude rate (recovery flies 3.0 live).
@@ -1139,6 +1149,8 @@ class LandingProfileExecutor:
             gear_down = True
             wheel_brake = self._rollout_wheel_brake(telemetry, geometry, ground_speed)
 
+        if stage in TRAFFIC_TURN_STAGES:
+            heading = self._traffic_direction_heading(telemetry, heading)
         altitude_ft = self.runway.threshold_y_m / FEET_TO_METERS + target_agl
         directive = FlightDirective(
             heading_deg=heading,
@@ -1750,6 +1762,15 @@ class LandingProfileExecutor:
                 ) * 4.0
             return clamp(observed_target, 135.0, qualified_upper)
         return clamp(self._human_final_speed.median, 135.0, qualified_upper)
+
+    def _traffic_direction_heading(self, telemetry: Telemetry, target_deg: float) -> float:
+        """A heading command the shorter way round of which is the traffic way."""
+        if telemetry.heading_deg is None:
+            return target_deg
+        remaining = ((target_deg - telemetry.heading_deg) * self.side) % 360.0
+        if 180.0 < remaining < 360.0 - TRAFFIC_TURN_REVERSAL_DEG:
+            return (telemetry.heading_deg + self.side * TRAFFIC_TURN_LEAD_DEG) % 360.0
+        return target_deg
 
     def _initial_heading(self, telemetry: Telemetry, geometry: RunwayGeometry) -> float:
         """Track the extended centerline into the break, crabbed for wind."""

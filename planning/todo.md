@@ -290,6 +290,24 @@ Evidence gathered first (2026-10-05):
   - Record touchdown speed and point, braking onset, stop margin, and the
     weight, density and wind the controller used.
 
+### 5.6 Right runway, crosswind track, any mission (2026-10-08, 6d036bc)
+- [x] Root cause of "landed on the wrong runway twice" (slot 2, Al Dhafra):
+  DCS names both strips 13/31 with headings 0.004 deg apart; the catalogue
+  key (airbase, designator, heading) merged the right strip away, so the
+  selector never saw it and steered 1.3 km left onto the other. Abu Dhabi
+  Intl's pair lost a strip the same way. Merge now compares thresholds
+  (150 m); selection takes the parallel strip whose extended centerline the
+  jet is on; traffic goes outside, away from the other strip.
+- [x] Crosswind drift: straight legs flew runway heading uncrabbed on a
+  12-21 s heading loop (100-140 m left of the initial live, 15 kt aloft
+  crosswind). Every straight leg now crabs on the measured wind; alignment
+  uses the initial's 0.03 deg/m intercept; course-hold gain = TAS/(g*6 s),
+  capped 3.5. Offline replay: 100 m -> under 5 m.
+- [x] Any .miz: the pilot's own export-telemetry phase tracker drives every
+  phase; a trainer script is reported (`live_trainer_phase`), never obeyed.
+- [ ] Live: slot 2 must land on the RIGHT 13 (right traffic, see 5.5), then
+  slot 6, then Kerman (4) and Lavan (5) regressions.
+
 ### 5.5 Open: final-turn roll-out timing (right traffic, Abu Dhabi)
 - [ ] Two of three live Abu Dhabi patterns (right traffic) arrived at FINAL
   11-15 degrees short of runway heading, overshot centerline 80-91 m, and
