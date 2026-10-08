@@ -2601,6 +2601,29 @@ class LearnedFinalPitchTrimTests(unittest.TestCase):
             self.assertLess(abs(marks[mark]), 6.0, mark)
 
 
+class InitialLineUpTests(unittest.TestCase):
+    def test_initial_steers_onto_centerline_before_the_break(self) -> None:
+        """Live 2026-10-08 slot 2 broke 500 m right after holding runway heading."""
+        profile = LandingProfileExecutor(RUNWAY, traffic_side="left")
+        right = profile.guidance(
+            telemetry(along_m=-800.0, lateral_m=600.0, heading_deg=RUNWAY.heading_deg,
+                      ias_kts=335.0),
+            mission("INITIAL"),
+        )
+        self.assertEqual(right.control_stage, "INITIAL")
+        self.assertAlmostEqual(
+            angle_diff(right.directive.heading_deg, RUNWAY.heading_deg), -15.0, delta=0.5,
+        )
+        on_line = LandingProfileExecutor(RUNWAY, traffic_side="left").guidance(
+            telemetry(along_m=-800.0, lateral_m=0.0, heading_deg=RUNWAY.heading_deg,
+                      ias_kts=335.0),
+            mission("INITIAL"),
+        )
+        self.assertAlmostEqual(
+            angle_diff(on_line.directive.heading_deg, RUNWAY.heading_deg), 0.0, delta=0.5,
+        )
+
+
 class FinalTurnLowRolloutTrimTests(unittest.TestCase):
     """Live 2026-10-08 Kerman: 155 ft below the turn target at -770 fpm, stick 0.15."""
 

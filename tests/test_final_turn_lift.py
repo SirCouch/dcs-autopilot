@@ -139,6 +139,25 @@ class MeasuredTurnTests(unittest.TestCase):
         self.assertEqual(profile._downwind_spacing_m(), DOWNWIND_SPACING_NM * NM_M)
         self.assertEqual(profile._final_turn_speed_kts(180.0, 180.0), 180.0)
 
+    def test_heavy_break_bank_follows_lift_as_the_jet_slows(self) -> None:
+        """Live 2026-10-08, 35,000 lb: 56 degrees at 228 KCAS sank 2,200 fpm."""
+        def break_bank(ias_kts: float) -> float:
+            plant = LiftLimitedTurnPlant(
+                weight_lb=35_000.0, along_m=2_400.0, lateral_m=-1_000.0, heading_deg=60.0,
+                agl_ft=1_300.0, ias_kts=ias_kts, bank_deg=-56.0,
+            )
+            profile = LandingProfileExecutor(RUNWAY, traffic_side="left")
+            for sequence in range(10):
+                profile.airframe.update(plant.telemetry(sequence))
+                plant.time_s += 0.05
+            return profile._break_bank_limit(plant.telemetry(10))
+
+        # Fast: the reference bank stands; slow and heavy: what the wing holds.
+        self.assertGreater(break_bank(330.0), 65.0)
+        slow = break_bank(228.0)
+        self.assertLess(slow, 52.0)
+        self.assertGreater(slow, 40.0)
+
     def test_live_windy_heavy_final_turn_now_captures(self) -> None:
         outcome = fly_final_turn(live_entry(), primed(live_entry()))
         self.assertIsNone(outcome["go_around"])

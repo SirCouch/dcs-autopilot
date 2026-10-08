@@ -63,6 +63,12 @@ GO_AROUND_RATE_LIMIT_FULL_FPM = 6_000.0
 GO_AROUND_RATE_LIMIT_PITCH = -0.12
 GO_AROUND_RATE_LIMIT_THROTTLE = 0.45
 BREAK_DIRECTION_BIAS_DEG = 10.0
+# Before the break the initial lines up on centerline. The trainer's INITIAL
+# can begin inside its gate while still off centerline: live 2026-10-08 slot 2
+# spawned 1,337 m right, held runway heading through INITIAL and broke 500 m
+# right of the runway.
+INITIAL_INTERCEPT_DEG_PER_M = 0.03
+INITIAL_INTERCEPT_LIMIT_DEG = 15.0
 DOWNWIND_CAPTURE_HEADING_TOLERANCE_DEG = 15.0
 DOWNWIND_CAPTURE_SPACING_TOLERANCE_NM = 0.25
 DOWNWIND_CAPTURE_MAX_IAS_KTS = 230.0
@@ -805,6 +811,14 @@ class LandingProfileExecutor:
         elif phase == "INITIAL":
             if geometry.along_m >= self.break_start_m:
                 self._break_committed = True
+            if not self._break_committed:
+                intercept = clamp(
+                    -geometry.lateral_m * INITIAL_INTERCEPT_DEG_PER_M,
+                    -INITIAL_INTERCEPT_LIMIT_DEG, INITIAL_INTERCEPT_LIMIT_DEG,
+                )
+                heading = (
+                    self.runway.heading_deg + intercept + self._wind_correction_deg(telemetry)
+                ) % 360.0
             if self._break_committed:
                 stage = "BREAK_ENTRY"
                 heading = (
@@ -871,6 +885,9 @@ class LandingProfileExecutor:
                     heading + self.side * BREAK_ROLLOUT_HEADING_LEAD_DEG
                 ) % 360.0
                 max_bank = BREAK_ROLLOUT_MAX_BANK_DEG
+                lift_bank = self._turn_lift_bank_limit_deg(telemetry, BREAK_AOA_SOFT_LIMIT_DEG)
+                if lift_bank is not None:
+                    max_bank = min(max_bank, lift_bank)
             else:
                 self._break_rollout_complete = True
                 stage = "DOWNWIND"
@@ -1136,6 +1153,12 @@ class LandingProfileExecutor:
             reference_bank = min(reference_bank, BREAK_ALTITUDE_PROTECT_MAX_BANK_DEG)
         if self._break_bank_ceiling is not None:
             reference_bank = min(reference_bank, self._break_bank_ceiling)
+        # A heavy jet decelerating through the break runs out of lift: live
+        # 2026-10-08 at 35,000 lb held 56 degrees down to 228 KCAS at 13.6
+        # degrees AoA (about 51 degrees available) and sank 2,200 fpm.
+        lift_bank = self._turn_lift_bank_limit_deg(telemetry, BREAK_AOA_SOFT_LIMIT_DEG)
+        if lift_bank is not None:
+            reference_bank = min(reference_bank, lift_bank)
         return reference_bank
 
     def _break_vertical_command(
@@ -1412,9 +1435,11 @@ class LandingProfileExecutor:
             return None
         return self.airframe.one_g_cas_kts(weight_lb, aoa_deg)
 
-    def _turn_lift_bank_limit_deg(self, telemetry: Telemetry) -> float | None:
+    def _turn_lift_bank_limit_deg(
+        self, telemetry: Telemetry, aoa_limit_deg: float = FINAL_TURN_LIFT_LIMIT_AOA_DEG,
+    ) -> float | None:
         """Steepest level bank the wing holds at the AoA limit and this CAS."""
-        one_g = self._measured_one_g_cas_kts(FINAL_TURN_LIFT_LIMIT_AOA_DEG)
+        one_g = self._measured_one_g_cas_kts(aoa_limit_deg)
         if one_g is None or telemetry.ias_kts is None:
             return None
         load = (telemetry.ias_kts / one_g) ** 2
