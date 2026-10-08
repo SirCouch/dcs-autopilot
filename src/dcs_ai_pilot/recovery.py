@@ -30,7 +30,7 @@ from .mission import (
     runway_situation,
 )
 from .models import AxisCommand, FlightDirective, Telemetry, clamp
-from .runway_suitability import runway_rejection
+from .runway_suitability import isa_density_ratio, runway_rejection
 from .safety import SafetyGate, TargetLimits
 
 PROFILE_NAME = "DCS runway recovery + F-16 overhead landing"
@@ -50,6 +50,16 @@ LIVE_LOSS_MIRROR_SOURCE = "DCS export F16LT v0.3.0 phase mirror after live train
 # On the wheels too: live 2026-10-08 run 8 released control at 112 kt on the
 # rollout when the trainer's state vanished, leaving the jet unsteered and
 # unbraked.
+# Recovery descent guard. The same flight-path angle sinks faster in thin air
+# (true airspeed is IAS/sqrt(sigma)), so the limit scales with field density
+# altitude as the pattern sink guards do. Arming catches the practice air start
+# mid-dive (about -1,000 fpm/s; armed at -2,041 fpm at Kerman on 2026-10-08,
+# and the 0.6 pull-out stick passed -2,360 fpm 0.45 s later through the FLCS
+# lag), so for the first seconds it allows a little beyond the armed descent.
+RECOVERY_MAX_DESCENT_MPS = 12.0
+RECOVERY_ENTRY_GRACE_S = 3.0
+RECOVERY_ENTRY_SINK_ALLOWANCE_MPS = 3.0
+
 LIVE_LOSS_CONTINUABLE_PHASES = frozenset({
     "ARMING", "INITIAL", "BREAK", "DOWNWIND", "PERCH", "FINAL_TURN", "FINAL", "SHORT_FINAL",
     "TOUCHDOWN", "ROLLOUT",
@@ -367,6 +377,8 @@ class RunwayRecoveryExecutor:
         self._current_phase = "SEARCH"
         self._phase_source = "DCS export F16LT v0.3.0 phase mirror"
         self._last_guidance: RecoveryGuidance | None = None
+        self._entry_time_s: float | None = None
+        self._entry_vertical_speed_mps = 0.0
 
     @property
     def controller(self) -> FlightController:
@@ -398,6 +410,8 @@ class RunwayRecoveryExecutor:
         self._current_phase = "SEARCH"
         self._phase_source = "DCS export F16LT v0.3.0 phase mirror"
         self._last_guidance = None
+        self._entry_time_s = None
+        self._entry_vertical_speed_mps = 0.0
 
     def reference_context(self) -> dict[str, object]:
         landing_reference = self.landing.reference_context()
@@ -740,6 +754,9 @@ class RunwayRecoveryExecutor:
         *,
         dt: float,
     ) -> AxisCommand:
+        if self._entry_time_s is None:
+            self._entry_time_s = telemetry.model_time
+            self._entry_vertical_speed_mps = telemetry.vertical_speed_mps or 0.0
         effective = self._effective_mission(telemetry, mission, advance=True)
         self._current_phase = effective.phase
         self._update_handoff(effective.phase)
@@ -787,6 +804,19 @@ class RunwayRecoveryExecutor:
             return f"runway recovery arming requires at least {ARM_ALTITUDE_MIN_FT:.0f} ft AGL"
         return None
 
+    def max_descent_mps(self, model_time: float) -> float:
+        """Recovery descent limit: density-scaled, widened just after arming."""
+        sigma = min(1.0, isa_density_ratio(max(0.0, self.runway.threshold_y_m)))
+        limit = RECOVERY_MAX_DESCENT_MPS / math.sqrt(sigma)
+        if (
+            self._entry_time_s is not None
+            and model_time - self._entry_time_s <= RECOVERY_ENTRY_GRACE_S
+        ):
+            limit = max(
+                limit, -self._entry_vertical_speed_mps + RECOVERY_ENTRY_SINK_ALLOWANCE_MPS,
+            )
+        return limit
+
     def envelope_failure(self, telemetry: Telemetry) -> str | None:
         guidance = self._last_guidance
         if guidance is None:
@@ -799,8 +829,15 @@ class RunwayRecoveryExecutor:
             return "bank angle exceeded the 40-degree runway-recovery limit"
         if telemetry.ias_kts is None or telemetry.ias_kts < 200.0:
             return "indicated airspeed fell below the 200-kt runway-recovery limit"
-        if telemetry.vertical_speed_mps is not None and telemetry.vertical_speed_mps < -12.0:
-            return "descent rate exceeded 2,360 fpm during runway recovery"
+        limit_mps = self.max_descent_mps(telemetry.model_time)
+        if (
+            telemetry.vertical_speed_mps is not None
+            and telemetry.vertical_speed_mps < -limit_mps
+        ):
+            return (
+                f"descent rate exceeded {limit_mps / FEET_TO_METERS * 60.0:,.0f} fpm "
+                "during runway recovery"
+            )
         agl_ft = None if telemetry.agl_m is None else telemetry.agl_m / FEET_TO_METERS
         minimum_agl_ft = 3_000.0 if guidance.control_stage == "RECOVERY_ENROUTE" else 820.0
         if agl_ft is None or agl_ft < minimum_agl_ft:

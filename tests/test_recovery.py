@@ -470,6 +470,38 @@ class RunwayRecoveryTests(unittest.TestCase):
         assert executor.last_guidance is not None
         self.assertEqual(executor.last_guidance.phase_source, LIVE_LOSS_MIRROR_SOURCE)
 
+    def test_descent_guard_scales_with_field_and_allows_the_arming_transient(self) -> None:
+        """Kerman 2026-10-08: armed at -2,041 fpm, the pull-out passed -2,360 in 0.45 s."""
+        kerman = replace(RUNWAY, airbase="Kerman", threshold_y_m=1_751.0)
+        executor = RunwayRecoveryExecutor(
+            kerman, cruise_altitude_ft=1_500.0, runway_source="F16LT_API",
+            selection_basis="guard test",
+        )
+        # Field density 0.84: 2,360 fpm becomes 2,574.
+        self.assertAlmostEqual(executor.max_descent_mps(0.0) / 0.3048 * 60.0, 2_574.0, delta=5.0)
+        state = SimState(
+            heading_rad=kerman.heading_rad, altitude_m=1_751.0 + 520.0,
+            speed_mps=408.0 / MPS_TO_KNOTS,
+            north_m=kerman.threshold_x_m - 9_800.0 * math.cos(kerman.heading_rad),
+            east_m=kerman.threshold_z_m - 9_800.0 * math.sin(kerman.heading_rad),
+        )
+        armed = replace(state.telemetry(1), vertical_speed_mps=-2_041.0 * 0.3048 / 60.0,
+                        model_time=4.0)
+        executor.update(armed, inactive_mission(), dt=0.05)
+        deeper = -2_620.0 * 0.3048 / 60.0
+        within = replace(armed, sequence=2, model_time=4.5, vertical_speed_mps=deeper)
+        self.assertNotIn("descent rate", executor.envelope_failure(within) or "")
+        later = replace(armed, sequence=3, model_time=7.5, vertical_speed_mps=deeper)
+        self.assertIn("descent rate exceeded 2,574 fpm", executor.envelope_failure(later) or "")
+        # At sea level the limit stays 2,360 fpm once the transient is over.
+        sea = RunwayRecoveryExecutor(
+            RUNWAY, cruise_altitude_ft=1_500.0, runway_source="F16LT_API",
+            selection_basis="guard test",
+        )
+        self.assertAlmostEqual(
+            sea.max_descent_mps(100.0) / 0.3048 * 60.0, 2_362.0, delta=5.0,
+        )
+
     def test_offline_simulator_captures_initial_without_f16lt_miz(self) -> None:
         heading = RUNWAY.heading_rad
         right = heading + math.pi / 2.0
