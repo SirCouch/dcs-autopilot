@@ -156,6 +156,12 @@ FINAL_TURN_ROLLOUT_TRACK_LAG_LIMIT_S = 1.4
 # from measured weight, lift, density and wind.
 FINAL_TURN_DESIGN_BANK_DEG = FINAL_TURN_BANK_DEG
 FINAL_TURN_DESIGN_AOA_DEG = 12.5
+# Heavier jets fly the design turn at a lower AoA, faster and wider, so the
+# vertical loop keeps lift in hand: live 2026-10-08 run 14 (35,000 lb) flew
+# 12.5 degrees with the stick saturated and reached 500 ft 39 degrees short.
+# With matched spacing the turn plant reached 500 ft 16 degrees short at 11.
+FINAL_TURN_HEAVY_DESIGN_AOA_DEG = 11.0
+FINAL_TURN_DESIGN_AOA_WEIGHTS_LB = (31_000.0, 35_000.0)
 # One degree below the 14-degree high-AoA guard, so the vertical loop keeps
 # room to arrest a sink at the bank cap.
 FINAL_TURN_LIFT_LIMIT_AOA_DEG = 13.0
@@ -1448,6 +1454,17 @@ class LandingProfileExecutor:
             return None
         return self.airframe.one_g_cas_kts(weight_lb, aoa_deg)
 
+    def _final_turn_design_aoa_deg(self) -> float:
+        """Design-turn AoA for the measured weight: lower for a heavy jet."""
+        weight_lb = self.airframe.weight_lb
+        light_lb, heavy_lb = FINAL_TURN_DESIGN_AOA_WEIGHTS_LB
+        if weight_lb is None or weight_lb <= light_lb:
+            return FINAL_TURN_DESIGN_AOA_DEG
+        fraction = clamp((weight_lb - light_lb) / (heavy_lb - light_lb), 0.0, 1.0)
+        return FINAL_TURN_DESIGN_AOA_DEG + fraction * (
+            FINAL_TURN_HEAVY_DESIGN_AOA_DEG - FINAL_TURN_DESIGN_AOA_DEG
+        )
+
     def _turn_lift_bank_limit_deg(
         self, telemetry: Telemetry, aoa_limit_deg: float | None = None,
     ) -> float | None:
@@ -1467,7 +1484,7 @@ class LandingProfileExecutor:
         The 1-g on-speed in a 45-degree bank asks for 1.41 g at that speed's
         AoA. Live, the throttle cut to 0.19 to slow to it and the jet sank.
         """
-        one_g = self._measured_one_g_cas_kts(FINAL_TURN_DESIGN_AOA_DEG)
+        one_g = self._measured_one_g_cas_kts(self._final_turn_design_aoa_deg())
         if one_g is None:
             return floor_kts
         turn = max(floor_kts, min(
@@ -1483,7 +1500,7 @@ class LandingProfileExecutor:
 
     def _downwind_speed_kts(self, telemetry: Telemetry) -> float:
         """Grader downwind speed, or the final-turn entry speed if faster."""
-        if self._measured_one_g_cas_kts(FINAL_TURN_DESIGN_AOA_DEG) is None:
+        if self._measured_one_g_cas_kts(self._final_turn_design_aoa_deg()) is None:
             return DOWNWIND_AIRSPEED_KTS
         floor = self._on_speed_target(telemetry, FINAL_TURN_AOA_DEG)
         return max(DOWNWIND_AIRSPEED_KTS, self._final_turn_speed_kts(floor, 180.0))
@@ -1498,7 +1515,7 @@ class LandingProfileExecutor:
         tighter than the grader's 1.2 NM.
         """
         floor = DOWNWIND_SPACING_NM * NM_M
-        one_g = self._measured_one_g_cas_kts(FINAL_TURN_DESIGN_AOA_DEG)
+        one_g = self._measured_one_g_cas_kts(self._final_turn_design_aoa_deg())
         if one_g is None:
             return floor
         sigma = self.airframe.density_ratio or isa_density_ratio(self.runway.threshold_y_m)

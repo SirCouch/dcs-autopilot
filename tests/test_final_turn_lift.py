@@ -129,6 +129,18 @@ class MeasuredTurnTests(unittest.TestCase):
         self.assertLess(entry, 216.0)
         self.assertAlmostEqual(profile._final_turn_speed_kts(179.6, 30.0), 179.6)
 
+    def test_heavy_jet_designs_its_turn_at_a_lower_aoa(self) -> None:
+        def design(weight_lb: float) -> float:
+            plant = LiftLimitedTurnPlant(
+                weight_lb=weight_lb, along_m=0.0, lateral_m=-2_500.0, heading_deg=180.0,
+                agl_ft=1_300.0, ias_kts=205.0,
+            )
+            return primed(plant)._final_turn_design_aoa_deg()
+
+        self.assertEqual(design(30_600.0), 12.5)
+        self.assertAlmostEqual(design(33_000.0), 11.75, delta=0.05)
+        self.assertEqual(design(36_000.0), 11.0)
+
     def test_grader_weight_alone_keeps_the_flown_law(self) -> None:
         plant = LiftLimitedTurnPlant(
             weight_lb=30_600.0, along_m=0.0, lateral_m=-2_500.0, heading_deg=180.0,
