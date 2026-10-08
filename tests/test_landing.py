@@ -2645,8 +2645,9 @@ class PredictedTouchdownTests(unittest.TestCase):
         sample = telemetry(along_m=-3_021.0, lateral_m=0.0, heading_deg=RUNWAY.heading_deg,
                            ias_kts=172.0, agl_ft=300.0, vertical_speed_fpm=-508.0)
         geometry = runway_geometry(RUNWAY, sample)
-        self.assertAlmostEqual(profile._predicted_touchdown_along_m(sample, geometry), 30.0,
-                               delta=40.0)
+        # 300 ft at -508 fpm is 35.4 s; at 172 kt that is 3,134 m: 114 m past.
+        self.assertAlmostEqual(profile._predicted_touchdown_along_m(sample, geometry), 114.0,
+                               delta=5.0)
         level = replace(sample, vertical_speed_mps=0.0)
         self.assertIsNone(profile._predicted_touchdown_along_m(level, geometry))
 
