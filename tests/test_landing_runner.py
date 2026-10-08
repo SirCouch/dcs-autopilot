@@ -128,6 +128,10 @@ class LandingRunnerTests(unittest.TestCase):
         practice = patch.object(runner, "PracticeClient")
         self.practice_client = practice.start().return_value
         self.addCleanup(practice.stop)
+        # Never touch the real logs/ directory from a test.
+        rotation = patch.object(runner, "rotate_large_log")
+        rotation.start()
+        self.addCleanup(rotation.stop)
         self.practice_client.request.return_value = {
             "offline": True, "loading": False, "mission": "practice.miz", "reset_available": True,
         }
@@ -321,3 +325,19 @@ class LandingRunnerTests(unittest.TestCase):
             sleep.assert_called_once()
             session.prepare_overhead_recovery.assert_called_once()
             session.land_at_airport.assert_not_called()
+
+
+class LogRotationTests(unittest.TestCase):
+    def test_large_logs_are_archived_before_a_run(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "live_landing_trace.ndjson"
+            log.write_text("x" * 50)
+            self.assertIsNone(runner.rotate_large_log(log, limit_bytes=100))
+            self.assertTrue(log.exists())
+            archive = runner.rotate_large_log(log, limit_bytes=10)
+            self.assertFalse(log.exists())
+            self.assertTrue(archive.name.startswith("live_landing_trace_"))
+            self.assertEqual(archive.read_text(), "x" * 50)

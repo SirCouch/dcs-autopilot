@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import secrets
 import socket
@@ -56,6 +57,28 @@ from .tanker_directory import TankerDirectorySource, latest_tanker_directory, ne
 from .theater import detect_theater_map
 
 ARM_CONFIRMATION = "ARM DCS AI PILOT"
+# The control thread reads dcs.log for mission state at this interval, not on
+# every telemetry packet (about 100 Hz).
+MISSION_LOG_POLL_INTERVAL_S = 0.2
+
+
+class _GarbageCollectionTimer:
+    """Longest Python garbage-collection pause, which stops every thread."""
+
+    def __init__(self) -> None:
+        self.started_at: float | None = None
+        self.longest_s = 0.0
+
+    def __call__(self, phase: str, _info: dict) -> None:
+        if phase == "start":
+            self.started_at = time.perf_counter()
+        elif self.started_at is not None:
+            self.longest_s = max(self.longest_s, time.perf_counter() - self.started_at)
+            self.started_at = None
+
+
+GC_TIMER = _GarbageCollectionTimer()
+gc.callbacks.append(GC_TIMER)
 DEFAULT_MAX_DESCENT_MPS = 12.0
 # Qualified-source Tacview diagnostics put the 90th/95th percentiles of banked
 # Al Dhafra sink samples at 2,643/3,131 fpm.  Preserve the tighter default in
@@ -116,6 +139,8 @@ class FlightSession:
         self._thread: Thread | None = None
         self._receiver: socket.socket | None = None
         self._sender: socket.socket | None = None
+        self._last_log_poll_at = 0.0
+        self._reset_control_timing()
         self._running = False
         self._armed = False
         self._armed_aircraft: str | None = None
@@ -579,6 +604,7 @@ class FlightSession:
             # Only a deliberate arm action may introduce a new session token.
             self._session_id = secrets.token_hex(8)
             self._command_sequence = 0
+            self._reset_control_timing()
             self._armed = True
             self._armed_aircraft = telemetry.aircraft
             self._release_requested_at = None
@@ -741,6 +767,63 @@ class FlightSession:
                     self._running = False
                     self._stop_event.set()
 
+    def _reset_control_timing(self) -> None:
+        """Worst control-thread timings since the last arm (live stall diagnosis).
+
+        Live 2026-10-06, DCS ran at exact 1x while control was released twice:
+        once by a 0.63x rate reading, once by an expired command. Both need the
+        control thread to have stalled for about 0.3 s; these say where.
+        """
+        self._timing_last_send_at: float | None = None
+        self._timing = {
+            "max_send_gap_s": 0.0, "max_poll_s": 0.0, "max_lock_wait_s": 0.0,
+            "max_iteration_s": 0.0, "max_drained_packets": 0,
+        }
+        GC_TIMER.longest_s = 0.0
+
+    def _timing_note(self, key: str, value: float) -> None:
+        if value > self._timing[key]:
+            self._timing[key] = value
+
+    @staticmethod
+    def _parse_datagram(
+        datagram: bytes, telemetry: Telemetry | None, mission: MissionState | None,
+    ) -> tuple[Telemetry | None, MissionState | None]:
+        if datagram.startswith(b"F16LTM1|"):
+            with suppress(MissionPacketError):
+                mission = parse_mission_state(datagram)
+        else:
+            with suppress(PacketError):
+                telemetry = parse_telemetry(datagram)
+        return telemetry, mission
+
+    def _drain_receiver(
+        self, telemetry: Telemetry | None, mission: MissionState | None,
+    ) -> tuple[Telemetry | None, MissionState | None, int]:
+        """Read every queued datagram and keep the newest of each kind.
+
+        After any stall the backlog is old: a command answering a queued
+        packet carries an expiry already in DCS's past.
+        """
+        assert self._receiver is not None
+        drained = 0
+        if not isinstance(self._receiver, socket.socket):
+            # Test bridges hand over one frame per iteration by design.
+            return telemetry, mission, drained
+        self._receiver.settimeout(0.0)
+        try:
+            while True:
+                try:
+                    datagram, _address = self._receiver.recvfrom(65_535)
+                except OSError:
+                    break
+                drained += 1
+                telemetry, mission = self._parse_datagram(datagram, telemetry, mission)
+        finally:
+            with suppress(OSError):
+                self._receiver.settimeout(0.05)
+        return telemetry, mission, drained
+
     def _control_loop(self) -> None:
         assert self._receiver is not None
         while not self._stop_event.is_set():
@@ -757,18 +840,28 @@ class FlightSession:
                         self._latch_disarm_locked("telemetry socket failed")
                 break
             else:
-                if datagram.startswith(b"F16LTM1|"):
-                    with suppress(MissionPacketError):
-                        mission_candidate = parse_mission_state(datagram)
-                else:
-                    with suppress(PacketError):
-                        candidate = parse_telemetry(datagram)
+                candidate, mission_candidate = self._parse_datagram(
+                    datagram, candidate, mission_candidate,
+                )
+                candidate, mission_candidate, drained = self._drain_receiver(
+                    candidate, mission_candidate,
+                )
+                if drained > self._timing["max_drained_packets"]:
+                    self._timing["max_drained_packets"] = drained
 
             received_at = time.monotonic()
             log_mission_candidate = None
-            if self._mission_log_source is not None:
+            if (
+                self._mission_log_source is not None
+                and received_at - self._last_log_poll_at >= MISSION_LOG_POLL_INTERVAL_S
+            ):
+                self._last_log_poll_at = received_at
                 log_mission_candidate = self._mission_log_source.poll(received_at=received_at)
+                self._timing_note("max_poll_s", time.monotonic() - received_at)
+            lock_requested_at = time.monotonic()
             with self._lock:
+                self._timing_note("max_lock_wait_s", time.monotonic() - lock_requested_at)
+                self._timing_note("max_iteration_s", lock_requested_at - received_at)
                 # Arming/readiness may poll the refueling feed while this thread
                 # waits for the lock. Its receive timestamp can then be newer
                 # than our UDP arrival. Evaluate freshness at processing time,
@@ -1008,6 +1101,10 @@ class FlightSession:
             )
             self._command_sequence += 1
             self._sender.sendto(packet, (self.config.host, self.config.command_port))
+            sent_at = time.monotonic()
+            if armed and self._timing_last_send_at is not None:
+                self._timing_note("max_send_gap_s", sent_at - self._timing_last_send_at)
+            self._timing_last_send_at = sent_at if armed else None
         except (OSError, ValueError) as exc:
             self._last_error = f"command socket failed: {exc}"
             self._latch_disarm_locked("command socket failed")
@@ -1640,6 +1737,14 @@ class FlightSession:
                     if self._simulation_rate_window_s is None
                     else round(self._simulation_rate_window_s, 3)
                 ),
+            },
+            "control_timing": {
+                **{
+                    (key[:-2] + "_ms" if key.endswith("_s") else key):
+                    (round(value * 1000.0, 1) if key.endswith("_s") else value)
+                    for key, value in self._timing.items()
+                },
+                "max_gc_pause_ms": round(GC_TIMER.longest_s * 1000.0, 1),
             },
             "armed": self._armed,
             "control_requested": bool(

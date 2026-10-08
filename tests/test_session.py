@@ -373,6 +373,34 @@ class FlightSessionTests(unittest.TestCase):
                 guarded._arming_failure_locked(accelerated) or "",
             )
 
+    def test_control_thread_answers_the_newest_packet_after_a_stall(self) -> None:
+        """A command for a queued packet would expire in DCS's past (live 2026-10-06 run 7)."""
+        session = FlightSession(config=RuntimeConfig(telemetry_timeout_s=2.0))
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver.bind(("127.0.0.1", 0))
+        receiver.settimeout(0.05)
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            session._receiver = receiver
+            for sequence in range(1, 6):
+                sender.sendto(telemetry_packet(sequence, 10.0 + sequence * 0.01),
+                              receiver.getsockname())
+            time.sleep(0.05)
+            first, _address = receiver.recvfrom(65_535)
+            telemetry, mission = session._parse_datagram(first, None, None)
+            telemetry, mission, drained = session._drain_receiver(telemetry, mission)
+            self.assertEqual(drained, 4)
+            self.assertEqual(telemetry.sequence, 5)
+            self.assertIsNone(mission)
+            # The socket is blocking with its timeout again afterwards.
+            self.assertEqual(receiver.gettimeout(), 0.05)
+            timing = session.status()["control_timing"]
+            self.assertIn("max_send_gap_ms", timing)
+            self.assertIn("max_gc_pause_ms", timing)
+        finally:
+            receiver.close()
+            sender.close()
+
     def test_rate_guard_rides_a_receiver_stall_but_not_sustained_acceleration(self) -> None:
         """Live 2026-10-06: DCS ran at exactly 1x while a 0.3 s receiver stall read 0.63x."""
         guarded = FlightSession(

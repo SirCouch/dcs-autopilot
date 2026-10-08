@@ -147,7 +147,9 @@ class RefuelingSessionTests(unittest.TestCase):
             if race_arm:
                 class ConcurrentArm:
                     def poll(self, *, received_at):
-                        if bridge.sequence == 22 and not bridge.armed_once:
+                        # The session polls the log at 5 Hz, so arm at the
+                        # first poll from frame 22 on.
+                        if bridge.sequence >= 22 and not bridge.armed_once:
                             # Deterministically interleave the foreground arm
                             # between UDP arrival and acquisition of the loop lock.
                             # It polls a newer log frame using a newer wall clock.

@@ -15,6 +15,21 @@ from dcs_ai_pilot.session import ARM_CONFIRMATION, FlightSession, FlightSessionE
 
 STATUS_LOG = Path.cwd() / "logs" / "live_landing_status.ndjson"
 TRACE_LOG = Path.cwd() / "logs" / "live_landing_trace.ndjson"
+# Appending to one ever-growing log (155 MB status, 90 MB trace on
+# 2026-10-06) invites slow writes; archive a large one before each run.
+LOG_ROTATE_BYTES = 20_000_000
+
+
+def rotate_large_log(path: Path, limit_bytes: int = LOG_ROTATE_BYTES) -> Path | None:
+    """Move ``path`` aside under a timestamped name once it exceeds the limit."""
+    try:
+        if path.stat().st_size <= limit_bytes:
+            return None
+    except OSError:
+        return None
+    archive = path.with_name(f"{path.stem}_{time.strftime('%Y%m%d_%H%M%S')}{path.suffix}")
+    path.rename(archive)
+    return archive
 
 
 def emit(event: str, payload: object) -> None:
@@ -46,6 +61,7 @@ def trace_status(status: dict) -> None:
         "telemetry": status.get("telemetry"),
         "advisory_context": landing.get("advisory_context"),
         "axes": status.get("last_axes"),
+        "control_timing": status.get("control_timing"),
         "proof": status.get("control_proof"),
         "foreground_process_id": foreground_pid,
         "stage": recovery.get("control_stage"),
@@ -96,6 +112,8 @@ def run(
     trace: bool = False,
     break_only: bool = False,
 ) -> int:
+    for log in (STATUS_LOG, TRACE_LOG):
+        rotate_large_log(log)
     if arm and confirmation != ARM_CONFIRMATION:
         emit("REFUSED", f"live control requires exact confirmation: {ARM_CONFIRMATION}")
         return 2
