@@ -13,8 +13,7 @@ from dcs_ai_pilot.mission import (
 )
 from dcs_ai_pilot.models import MPS_TO_KNOTS, FlightDirective, Telemetry, Vec3
 from dcs_ai_pilot.recovery import (
-    DEBRIEF_ROLLOUT_SOURCE,
-    LIVE_LOSS_MIRROR_SOURCE,
+    PILOT_PHASE_SOURCE,
     RunwayRecoveryExecutor,
     select_runway,
 )
@@ -112,17 +111,30 @@ def primed_ground_rollout() -> RunwayRecoveryExecutor:
         RUNWAY, cruise_altitude_ft=1500,
         runway_source="F16LT_API", selection_basis="ground rollout regression",
     )
+    executor._phase_tracker.phase = "ROLLOUT"
     for sequence in range(11):
         executor.update(
             ground_sample(sequence, model_time=222.0 + sequence * 0.1),
-            ground_mission("ROLLOUT" if sequence < 5 else "DEBRIEF", sequence), dt=0.1,
+            inactive_mission(sequence), dt=0.1,
         )
     return executor
 
 
+def windy_sample(state: SimState, sequence: int, wind: Vec3) -> Telemetry:
+    """The plant flies through the air; the export reports ground velocity and wind."""
+    sample = state.telemetry(sequence)
+    air = sample.velocity_mps
+    return replace(sample, wind_mps=wind,
+                   velocity_mps=Vec3(air.x + wind.x, air.y, air.z + wind.z))
+
+
 class RunwayRecoveryTests(unittest.TestCase):
-    def test_ground_rollout_brakes_to_stop_after_grader_clears_runway(self) -> None:
-        """One-dimensional ground plant; no wheel-impact or steering fidelity claim."""
+    def test_ground_rollout_brakes_to_stop_whatever_the_trainer_reports(self) -> None:
+        """One-dimensional ground plant; no wheel-impact or steering fidelity claim.
+
+        A trainer script grades, clears its runway, and resets to SEARCH
+        mid-rollout (live 2026-10-04 and 10-08); none of it steers the pilot.
+        """
         for braking_mps2, catalog_runway in (
             (2.5, RUNWAY), (4.0, RUNWAY), (2.5, RECIPROCAL_RUNWAY),
         ):
@@ -131,13 +143,14 @@ class RunwayRecoveryTests(unittest.TestCase):
                     RUNWAY, cruise_altitude_ft=1500,
                     runway_source="F16LT_API", selection_basis="ground rollout simulation",
                 )
+                executor._phase_tracker.phase = "ROLLOUT"
                 dt, coast_mps2, reset_s = 0.1, 0.7, 6.5
                 # Anchor the scoring reset at the recorded 105.2 kt / 2503 m.
                 reset_speed_mps = 105.2 / MPS_TO_KNOTS
                 speed_mps = reset_speed_mps + coast_mps2 * reset_s
                 along_m = 2503.0 - (speed_mps + reset_speed_mps) * reset_s / 2.0
                 saw_braking = False
-                saw_continuation = False
+                saw_trainer_reset = False
                 for sequence in range(600):
                     elapsed = sequence * dt
                     phase = "ROLLOUT" if elapsed < 0.5 else (
@@ -151,15 +164,13 @@ class RunwayRecoveryTests(unittest.TestCase):
                     command = executor.update(sample, mission, dt=dt)
                     self.assertEqual(command.throttle, 0.0)
                     self.assertTrue(command.gear_down)
-                    self.assertIn(executor.last_guidance.control_stage, {"ROLLOUT", "STOPPED"})
+                    guidance = executor.last_guidance
+                    self.assertIn(guidance.control_stage, {"ROLLOUT", "STOPPED"})
+                    self.assertEqual(guidance.phase_source, PILOT_PHASE_SOURCE)
                     if phase == "SEARCH":
                         self.assertIsNone(mission.runway())
-                        self.assertEqual(mission.phase, "SEARCH")
-                        self.assertEqual(
-                            executor.last_guidance.phase_source, DEBRIEF_ROLLOUT_SOURCE,
-                        )
-                        self.assertEqual(executor.current_phase, "DEBRIEF")
-                        saw_continuation = True
+                        self.assertIsNone(guidance.live_trainer_phase)
+                        saw_trainer_reset = True
                     if command.wheel_brake:
                         # Limited runway can now require settled-ground braking
                         # before the normal 95-kt trigger. The dedicated braking
@@ -169,13 +180,13 @@ class RunwayRecoveryTests(unittest.TestCase):
                         self.assertLessEqual(sample.agl_m, 7.0 * 0.3048)
                         self.assertLessEqual(command.pitch, 0.0)
                         saw_braking = True
-                    if executor.last_guidance.control_stage == "STOPPED":
+                    if guidance.control_stage == "STOPPED":
                         break
                     deceleration = braking_mps2 if command.wheel_brake else coast_mps2
                     next_speed = max(0.0, speed_mps - deceleration * dt)
                     along_m += (speed_mps + next_speed) * dt / 2.0
                     speed_mps = next_speed
-                self.assertTrue(saw_continuation)
+                self.assertTrue(saw_trainer_reset)
                 self.assertTrue(saw_braking)
                 self.assertEqual(executor.last_guidance.control_stage, "STOPPED")
                 self.assertLessEqual(sample.ground_speed_kts, 1.0)
@@ -183,101 +194,36 @@ class RunwayRecoveryTests(unittest.TestCase):
                 self.assertTrue(command.wheel_brake)
                 self.assertIsNone(executor.landing.go_around_reason)
 
-    def test_debrief_handoff_accepts_rollout_on_a_humped_runway(self) -> None:
-        """Abu Dhabi Intl 13 (2026-10-04): the line between the surveyed ends
-        (10.7 m and 28.0 m) sat 23 ft under the wheels at 2,108 m, so the
-        trainer's DEBRIEF clear-out disarmed a 109-kt rollout."""
-
-        runway = replace(RUNWAY, length_m=3031.6, threshold_y_m=10.7, end_y_m=28.0)
-        executor = RunwayRecoveryExecutor(
-            runway, cruise_altitude_ft=1500,
-            runway_source="F16LT_API", selection_basis="humped runway regression",
-        )
-        along = 2108.0
-        sample = ground_sample(speed_kts=126.0, along_m=along)
-        on_pavement = replace(sample, position_m=Vec3(
-            sample.position_m.x, 28.0 + 6.1 * 0.3048, sample.position_m.z,
-        ))
-        self.assertTrue(executor._ground_rollout_sample(on_pavement))
-        # Radar AGL that places the ground outside the runway's surveyed
-        # elevation range still has to agree with the surveyed line.
-        floating = replace(on_pavement, position_m=Vec3(
-            sample.position_m.x, 40.0 + 6.1 * 0.3048, sample.position_m.z,
-        ))
-        self.assertFalse(executor._ground_rollout_sample(floating))
-
-    def test_ground_debrief_handoff_keeps_mission_and_contact_faults(self) -> None:
-        sample, mission = ground_sample(), ground_mission("SEARCH")
-        wrong_catalog = mission.fields["nearby_runway_1"].split(",")
-        wrong_catalog[7] = "100.0"  # Inside the old 150-m airborne match; wrong pavement.
-        field_changes = (
-            {"version": "0.4.0"}, {"player": "Another pilot"},
-            {"unit_type": "Another aircraft"}, {"state_source": "another relay"},
-            {"nearby_runway_count": "0"}, {"ownship_in_air": "1"},
-            {"nearby_runway_1": ",".join(wrong_catalog)},
-            {**live_mission("SEARCH").fields, "runway_width": "30.0"},
-            ground_mission("SEARCH", catalog_runway=replace(
-                RECIPROCAL_RUNWAY,
-                threshold_x_m=RECIPROCAL_RUNWAY.threshold_x_m + 100.0,
-            )).fields,
-        )
-        cases = [("missing/stale mission", sample, None),
-                 ("inactive mission", sample, replace(mission, active=False))]
-        cases.extend(
-            (str(changes), sample, replace(mission, fields={**mission.fields, **changes}))
-            for changes in field_changes
-        )
-        cases.extend((label, replace(sample, **changes), mission) for label, changes in (
-            ("time rewind", {"model_time": 2.0}),
-            ("handoff expiry", {"model_time": 283.0}),
-            ("airborne", {"agl_m": 25.0 * 0.3048}),
-            ("climbing", {"vertical_speed_mps": 2.0}),
-            ("unknown gear", {"gear_nose": None}),
-            ("missing velocity", {"velocity_mps": None}),
-            ("off runway", {"position_m": Vec3(2503, 6.1 * 0.3048, 0)}),
-        ))
-        for label, changed_sample, changed_mission in cases:
-            with self.subTest(case=label):
+    def test_trainer_state_never_steers_the_pilot(self) -> None:
+        """Any .miz: a trainer script may be absent, stale, reset, or elsewhere."""
+        live_rollout = live_mission("ROLLOUT")
+        trainer_states = {
+            "missing": None,
+            "inactive": inactive_mission(),
+            "SEARCH reset": ground_mission("SEARCH"),
+            "DEBRIEF": ground_mission("DEBRIEF"),
+            "UPWIND": live_mission("UPWIND"),
+            "another version": replace(
+                live_rollout, fields={**live_rollout.fields, "version": "0.4.0"}),
+            "another runway": replace(
+                live_rollout, fields={**live_rollout.fields, "runway_threshold_x": "2000.0"}),
+        }
+        for label, mission in trainer_states.items():
+            with self.subTest(trainer=label):
                 executor = primed_ground_rollout()
-                with self.assertRaisesRegex(ValueError, "live F16LT state disappeared"):
-                    executor.update(changed_sample, changed_mission, dt=0.1)
-
-    def test_ground_handoff_needs_active_debrief_and_is_cleared_by_reset(self) -> None:
-        for preview_debrief in (False, True):
-            executor = RunwayRecoveryExecutor(
-                RUNWAY, cruise_altitude_ft=1500,
-                runway_source="F16LT_API", selection_basis="debrief authorization regression",
-            )
-            for sequence in range(10):
-                executor.update(
-                    ground_sample(sequence, model_time=222.0 + sequence * 0.1),
-                    ground_mission("ROLLOUT"), dt=0.1,
-                )
-            if preview_debrief:
-                for sequence in range(10):
-                    executor.guidance(
-                        ground_sample(sequence, model_time=223.0 + sequence * 0.1),
-                        ground_mission("DEBRIEF"),
-                    )
-            # The trainer resetting mid-rollout continues the rollout on the
-            # mirror (live 2026-10-08 run 8 released control at 112 kt) and,
-            # retaining runway metadata during SEARCH, never requests a takeoff.
-            for search in (ground_mission("SEARCH"), live_mission("SEARCH")):
-                executor.update(ground_sample(), search, dt=0.1)
+                executor.update(ground_sample(11, model_time=223.2), mission, dt=0.1)
                 self.assertEqual(executor.current_phase, "ROLLOUT")
-                assert executor.last_guidance is not None
-                self.assertIn(executor.last_guidance.control_stage, {"ROLLOUT", "STOPPED"})
-                self.assertEqual(executor.last_guidance.phase_source, LIVE_LOSS_MIRROR_SOURCE)
-
+                guidance = executor.last_guidance
+                assert guidance is not None
+                self.assertIn(guidance.control_stage, {"ROLLOUT", "STOPPED"})
+                self.assertEqual(guidance.phase_source, PILOT_PHASE_SOURCE)
+        # A matching trainer's own phase is reported beside the pilot's.
         executor = primed_ground_rollout()
-        self.assertIn(
-            "not in DEBRIEF",
-            executor.arming_failure(ground_sample(), ground_mission("SEARCH")) or "",
-        )
+        executor.update(ground_sample(11, model_time=223.2), ground_mission("DEBRIEF"), dt=0.1)
+        self.assertEqual(executor.last_guidance.live_trainer_phase, "DEBRIEF")
+        self.assertIn("not in ROLLOUT", executor.arming_failure(ground_sample(), None) or "")
         executor.reset()
-        executor.update(ground_sample(), ground_mission("ROLLOUT"), dt=0.1)
-        executor.update(ground_sample(), ground_mission("SEARCH"), dt=0.1)
-        self.assertEqual(executor.current_phase, "ROLLOUT")
+        self.assertEqual(executor.current_phase, "SEARCH")
 
     def test_startup_pitch_damping_reduces_lagged_flight_path_overshoot(self) -> None:
         """Exercise a delayed flight-path plant, not only a saved axis sample."""
@@ -372,13 +318,14 @@ class RunwayRecoveryTests(unittest.TestCase):
                     )
                     command = executor.update(sample, inactive_mission(sequence), dt=0.05)
                     self.assertIsNone(executor.envelope_failure(sample))
-                    if executor.current_phase == "INITIAL":
+                    if executor.last_guidance.control_stage == "BREAK_ENTRY":
                         break
                     state.step(command, 0.05)
+                # Judged where it counts, at the break.
                 self.assertEqual(executor.current_phase, "INITIAL")
                 geometry = runway_geometry(runway, sample)
-                self.assertLess(abs(geometry.lateral_nm), 0.5)
-                self.assertAlmostEqual(sample.agl_m / 0.3048, 1500, delta=350)
+                self.assertLess(abs(geometry.lateral_m), 60.0)
+                self.assertAlmostEqual(sample.agl_m / 0.3048, 1500, delta=250)
 
     def test_selects_requested_airbase_and_direction_from_live_geometry(self) -> None:
         reciprocal = Runway(
@@ -414,7 +361,7 @@ class RunwayRecoveryTests(unittest.TestCase):
         self.assertIs(nearest.runway, reciprocal)
         self.assertIn("nearest", nearest_basis)
 
-    def test_live_phase_handoff_is_guarded_and_survives_losing_the_trainer(self) -> None:
+    def test_a_trainer_phase_neither_advances_nor_holds_the_pilot(self) -> None:
         state = SimState(
             heading_rad=RUNWAY.heading_rad,
             altitude_m=1_500.0 * 0.3048,
@@ -430,45 +377,71 @@ class RunwayRecoveryTests(unittest.TestCase):
         )
         sample = state.telemetry(1)
 
+        # A trainer's UPWIND used to start a closed break from here.
         upwind = executor.guidance(sample, live_mission("UPWIND"))
-        self.assertTrue(executor.handed_off)
-        self.assertEqual(upwind.control_stage, "CLOSED_BREAK_ENTRY")
-        self.assertIn(
-            "not in UPWIND",
-            executor.arming_failure(sample, live_mission("UPWIND")) or "",
-        )
+        self.assertFalse(executor.handed_off)
+        self.assertNotIn(upwind.control_stage, {"CLOSED_BREAK_ENTRY", "BREAK_ENTRY", "BREAK"})
+        self.assertEqual(upwind.live_trainer_phase, "UPWIND")
+        self.assertIsNone(executor.arming_failure(sample, live_mission("UPWIND")))
 
-        executor.reset()
-        executor.update(sample, live_mission("INITIAL"), dt=0.05)
-        self.assertEqual(executor.current_phase, "INITIAL")
-        # The trainer is optional: losing it mid-pattern continues on the
-        # synchronized local mirror from the same phase instead of faulting.
-        executor.update(sample, inactive_mission(2), dt=0.05)
-        self.assertEqual(executor.current_phase, "INITIAL")
-        assert executor.last_guidance is not None
-        self.assertEqual(executor.last_guidance.phase_source, LIVE_LOSS_MIRROR_SOURCE)
+        # The pilot's own corridor gate decides, whatever the trainer says.
+        executor.update(sample, live_mission("BREAK"), dt=0.05)
+        self.assertEqual(executor.current_phase, "ARMING")
+        self.assertEqual(executor.last_guidance.control_stage, "INITIAL_CAPTURE")
+        executor.update(replace(sample, sequence=2, model_time=0.05), inactive_mission(2),
+                        dt=0.05)
+        self.assertEqual(executor.current_phase, "ARMING")
+        self.assertEqual(executor.last_guidance.phase_source, PILOT_PHASE_SOURCE)
 
-    def test_losing_the_trainer_on_the_rollout_keeps_steering_and_braking(self) -> None:
-        """Live 2026-10-08 run 8 released control at 112 kt when the trainer vanished."""
-        state = SimState(
-            heading_rad=RUNWAY.heading_rad,
-            altitude_m=RUNWAY.threshold_y_m + 2.0,
-            speed_mps=112.0 / MPS_TO_KNOTS,
-            north_m=RUNWAY.threshold_x_m + 1_400.0 * math.cos(RUNWAY.heading_rad),
-            east_m=RUNWAY.threshold_z_m + 1_400.0 * math.sin(RUNWAY.heading_rad),
-        )
-        executor = RunwayRecoveryExecutor(
-            RUNWAY, cruise_altitude_ft=1_500.0, runway_source="F16LT_API",
-            selection_basis="live test",
-        )
-        sample = replace(state.telemetry(1), agl_m=2.0, vertical_speed_mps=0.0)
-        executor.update(sample, live_mission("ROLLOUT"), dt=0.05)
-        self.assertEqual(executor.current_phase, "ROLLOUT")
-        executor.update(replace(sample, sequence=2, model_time=sample.model_time + 0.05),
-                        inactive_mission(2), dt=0.05)
-        self.assertEqual(executor.current_phase, "ROLLOUT")
-        assert executor.last_guidance is not None
-        self.assertEqual(executor.last_guidance.phase_source, LIVE_LOSS_MIRROR_SOURCE)
+    def test_wind_crab_holds_the_extended_centerline_into_the_break(self) -> None:
+        """Live 2026-10-08: 15 m/s aloft from 32 degrees right slid the jet left.
+
+        Uncrabbed legs drifted 100-140 m off the initial. The plant flies
+        through the air and the wind carries it; the export reports ground
+        velocity and wind, as DCS does.
+        """
+        runway = replace(RUNWAY, heading_deg=127.9, threshold_x_m=-209_959.1,
+                         threshold_z_m=-174_610.5, threshold_y_m=16.0)
+        # Air moving toward 340 degrees, from the right of runway 13.
+        wind = Vec3(15.0 * math.cos(math.radians(340.0)), 0.0,
+                    15.0 * math.sin(math.radians(340.0)))
+
+        def fly(crab: bool) -> tuple[float, str]:
+            heading = runway.heading_rad
+            state = SimState(
+                heading_rad=heading, altitude_m=16.0 + 1_500.0 * 0.3048,
+                speed_mps=320.0 / MPS_TO_KNOTS,
+                north_m=runway.threshold_x_m - 8.0 * NM_M * math.cos(heading),
+                east_m=runway.threshold_z_m - 8.0 * NM_M * math.sin(heading),
+            )
+            executor = RunwayRecoveryExecutor(
+                runway, cruise_altitude_ft=1_550.0, runway_source="DCS_API",
+                selection_basis="crosswind initial",
+            )
+            if not crab:
+                executor.landing.wind_correction_deg = lambda *_args, **_kwargs: 0.0
+            worst_lateral_m = 0.0
+            dt = 0.05
+            for sequence in range(round(150.0 / dt)):
+                sample = replace(windy_sample(state, sequence, wind),
+                                 agl_m=state.altitude_m - 16.0)
+                command = executor.update(sample, inactive_mission(sequence), dt=dt)
+                geometry = runway_geometry(runway, sample)
+                if executor.last_guidance.control_stage in {"BREAK_ENTRY", "BREAK"}:
+                    break
+                if geometry.along_m > -3.0 * NM_M:
+                    worst_lateral_m = max(worst_lateral_m, abs(geometry.lateral_m))
+                state.step(command, dt)
+                state.north_m += wind.x * dt
+                state.east_m += wind.z * dt
+            return worst_lateral_m, executor.current_phase
+
+        crabbed_lateral, crabbed_phase = fly(crab=True)
+        self.assertEqual(crabbed_phase, "INITIAL")
+        self.assertLess(crabbed_lateral, 15.0)
+        # Uncrabbed, the jet holds about 100 m downwind of the centerline.
+        uncrabbed_lateral, _ = fly(crab=False)
+        self.assertGreater(uncrabbed_lateral, 60.0)
 
     def test_descent_guard_scales_with_field_and_allows_the_arming_transient(self) -> None:
         """Kerman 2026-10-08: armed at -2,041 fpm, the pull-out passed -2,360 in 0.45 s."""
@@ -526,6 +499,7 @@ class RunwayRecoveryTests(unittest.TestCase):
         initial = executor.guidance(state.telemetry(0), inactive_mission())
         initial_distance_nm = initial.distance_to_initial_nm
         maximum_bank_deg = 0.0
+        initial_geometry = None
 
         dt = 0.05
         for sequence in range(round(300.0 / dt)):
@@ -537,23 +511,25 @@ class RunwayRecoveryTests(unittest.TestCase):
             self.assertLessEqual(command.throttle, 1.0)
             state.step(command, dt)
             maximum_bank_deg = max(maximum_bank_deg, abs(math.degrees(state.bank_rad)))
-            if executor.current_phase == "INITIAL":
+            if executor.current_phase == "INITIAL" and initial_geometry is None:
+                initial_geometry = runway_geometry(RUNWAY, state.telemetry(sequence + 1))
+            if executor.last_guidance.control_stage == "BREAK_ENTRY":
                 break
 
         final_sample = state.telemetry(sequence + 1)
         final_geometry = runway_geometry(RUNWAY, final_sample)
         self.assertEqual(executor.current_phase, "INITIAL")
         self.assertTrue(executor.handed_off)
-        self.assertLess(abs(final_geometry.lateral_nm), 0.5)
-        self.assertGreaterEqual(final_geometry.along_nm, -3.0)
+        assert initial_geometry is not None
+        self.assertLess(abs(initial_geometry.lateral_nm), 0.5)
+        self.assertGreaterEqual(initial_geometry.along_nm, -3.0)
         self.assertLess(initial.distance_to_initial_nm, 20.0)
         self.assertLess(executor.last_guidance.distance_to_initial_nm, initial_distance_nm)
         self.assertLessEqual(maximum_bank_deg, 40.0)
-        self.assertAlmostEqual(final_sample.agl_m / 0.3048, 1_500.0, delta=350.0)
-        self.assertEqual(
-            executor.last_guidance.phase_source,
-            "DCS export F16LT v0.3.0 phase mirror",
-        )
+        # At the break: on the centerline and at pattern altitude.
+        self.assertLess(abs(final_geometry.lateral_m), 60.0)
+        self.assertAlmostEqual(final_sample.agl_m / 0.3048, 1_500.0, delta=250.0)
+        self.assertEqual(executor.last_guidance.phase_source, PILOT_PHASE_SOURCE)
 
 
 if __name__ == "__main__":

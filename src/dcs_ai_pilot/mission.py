@@ -11,6 +11,11 @@ from .models import MPS_TO_KNOTS, Telemetry
 
 NM_M = 1852.0
 FEET_TO_METERS = 0.3048
+# Two catalogue rows are one runway direction only when their thresholds lie
+# this close. DCS names parallel strips alike: Al Dhafra's two runway 13s are
+# 1.9 km apart with headings 0.004 degrees apart, so name and heading alone
+# merged the second strip away (live 2026-10-08, landed on the wrong one).
+DUPLICATE_THRESHOLD_M = 150.0
 
 
 class MissionPacketError(ValueError):
@@ -158,11 +163,21 @@ class RunwayCatalogEntry:
     terrain_right_m: float | None = None
 
     @property
-    def key(self) -> tuple[str, str, int]:
-        return (
-            self.runway.airbase.casefold(),
-            self.runway.designator.casefold(),
-            round(self.runway.heading_deg * 10.0),
+    def key(self) -> tuple[str, str]:
+        """Airbase and designator: shared by parallel strips, see same_direction."""
+        return (self.runway.airbase.casefold(), self.runway.designator.casefold())
+
+    def same_direction(self, other: RunwayCatalogEntry) -> bool:
+        """The same physical runway and landing direction, not a parallel strip."""
+        heading_gap = abs((self.runway.heading_deg - other.runway.heading_deg + 180.0) % 360.0
+                          - 180.0)
+        return bool(
+            self.key == other.key
+            and heading_gap <= 1.0
+            and math.hypot(
+                self.runway.threshold_x_m - other.runway.threshold_x_m,
+                self.runway.threshold_z_m - other.runway.threshold_z_m,
+            ) <= DUPLICATE_THRESHOLD_M
         )
 
     def wind_components_kts(self) -> tuple[float, float] | None:
@@ -275,14 +290,19 @@ def parse_runway_row(encoded: str, *, default_source: str = "DCS_API") -> Runway
 def merged_catalog(
     *catalogs: tuple[RunwayCatalogEntry, ...] | list[RunwayCatalogEntry],
 ) -> tuple[RunwayCatalogEntry, ...]:
-    """Combine catalogues; the first occurrence of each runway direction wins."""
+    """Combine catalogues; the first occurrence of each runway direction wins.
 
-    seen: set[tuple[str, str, int]] = set()
+    Parallel strips that share a designator are kept apart by threshold
+    position (DUPLICATE_THRESHOLD_M).
+    """
+
+    seen: dict[tuple[str, str], list[RunwayCatalogEntry]] = {}
     merged: list[RunwayCatalogEntry] = []
     for catalog in catalogs:
         for entry in catalog:
-            if entry.key not in seen:
-                seen.add(entry.key)
+            same_name = seen.setdefault(entry.key, [])
+            if not any(entry.same_direction(kept) for kept in same_name):
+                same_name.append(entry)
                 merged.append(entry)
     return tuple(merged)
 

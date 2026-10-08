@@ -19,6 +19,7 @@ from dcs_ai_pilot.mission import (
 from dcs_ai_pilot.mission_log import MissionLogSource
 from dcs_ai_pilot.models import MPS_TO_KNOTS
 from dcs_ai_pilot.recovery import select_runway
+from dcs_ai_pilot.runway_suitability import choose_traffic_side
 
 KT = 1.0 / MPS_TO_KNOTS  # m/s per knot
 
@@ -173,6 +174,88 @@ class LuaHookParityTests(unittest.TestCase):
         selected, _ = select_runway(catalog, north_m=-216000.0, east_m=-168000.0,
                                     airbase="Far Field 14", designator="09")
         self.assertEqual(selected.runway.threshold_z_m, 300000.0 - 1250.0)
+
+
+def al_dhafra_rows(wind: tuple[float, float] | None = None) -> tuple[RunwayCatalogEntry, ...]:
+    """Al Dhafra's two strips exactly as DCS reported them on 2026-10-08.
+
+    Both are named 13/31 with headings 0.004 degrees apart, 1.3 km abreast.
+    """
+    return (
+        entry("Al Dhafra AFB", "13", 127.94497500451, -209959.14095956, -174610.50813363, wind),
+        entry("Al Dhafra AFB", "13", 127.94877258969, -211877.53449913, -174306.90605075, wind),
+        entry("Al Dhafra AFB", "31", 307.94497500451, -212096.42154044, -171869.49186637, wind),
+        entry("Al Dhafra AFB", "31", 307.94877258969, -214014.99675087, -171566.03144925, wind),
+    )
+
+
+def along_centerline(runway_entry: RunwayCatalogEntry, along_m: float,
+                     lateral_m: float = 0.0) -> tuple[float, float]:
+    runway = runway_entry.runway
+    heading = runway.heading_rad
+    return (
+        runway.threshold_x_m + along_m * math.cos(heading) - lateral_m * math.sin(heading),
+        runway.threshold_z_m + along_m * math.sin(heading) + lateral_m * math.cos(heading),
+    )
+
+
+class ParallelRunwayTests(unittest.TestCase):
+    """DCS names parallel strips alike; live 2026-10-08 the pilot landed on the wrong one."""
+
+    def test_parallel_strips_with_one_designator_both_survive_the_merge(self) -> None:
+        rows = al_dhafra_rows()
+        # The same rows again (nearby list plus map directory) still merge.
+        catalog = merged_catalog(rows, rows)
+        self.assertEqual(len(catalog), 4)
+        self.assertEqual(
+            sorted(round(item.runway.threshold_x_m) for item in catalog
+                   if item.runway.designator == "13"),
+            [-211878, -209959],
+        )
+        # A slightly different reading of the same threshold is not a new strip.
+        moved = entry("Al Dhafra AFB", "13", 127.95, -209_959.1 + 40.0, -174_610.5)
+        self.assertEqual(len(merged_catalog(rows, (moved,))), 4)
+
+    def test_selects_the_strip_the_jet_is_lined_up_with(self) -> None:
+        # The 2026-10-08 ground wind: 12 kt head, 7 kt from the right on 13.
+        rows = al_dhafra_rows(wind=(5.6, -2.0))
+        left_13, right_13 = rows[0], rows[1]
+        # Slot 2's air start: 9.7 km out, 1,337 m right of the left strip.
+        selected, basis = select_runway(rows, north_m=-205_019.0, east_m=-183_119.6)
+        self.assertIs(selected, right_13)
+        self.assertIn("right of 2 parallel runways", basis)
+        self.assertIn("most-into-wind", basis)
+        north, east = along_centerline(left_13, -9_760.0, 9.0)
+        selected, basis = select_runway(rows, north_m=north, east_m=east)
+        self.assertIs(selected, left_13)
+        self.assertIn("left of 2 parallel runways", basis)
+        # Requesting "13" by name is still resolved by alignment.
+        selected, _ = select_runway(rows, north_m=-205_019.0, east_m=-183_119.6,
+                                    airbase="Al Dhafra", designator="13")
+        self.assertIs(selected, right_13)
+        # The pattern stays outside, away from the other strip.
+        self.assertEqual(choose_traffic_side(right_13, rows)[0], "right")
+        self.assertEqual(choose_traffic_side(left_13, rows)[0], "left")
+
+    def test_alignment_choice_holds_at_any_heading_and_location(self) -> None:
+        for heading in (0.0, 45.0, 137.0, 225.0, 359.0):
+            with self.subTest(heading=heading):
+                origin_north, origin_east = 310_000.0, -42_000.0
+                right_north = -math.sin(math.radians(heading))
+                right_east = math.cos(math.radians(heading))
+                strips = tuple(
+                    entry("Anyfield", "09", heading,
+                          origin_north + offset * right_north + stagger * right_north * 0.0
+                          + stagger * math.cos(math.radians(heading)),
+                          origin_east + offset * right_east
+                          + stagger * math.sin(math.radians(heading)))
+                    for offset, stagger in ((-400.0, 0.0), (0.0, 900.0), (400.0, -600.0))
+                )
+                for index, side in enumerate(("left", "center", "right")):
+                    north, east = along_centerline(strips[index], -15_000.0, 60.0)
+                    selected, basis = select_runway(strips, north_m=north, east_m=east)
+                    self.assertIs(selected, strips[index])
+                    self.assertIn(f"{side} of 3 parallel runways", basis)
 
 
 class WindAwareSelectionTests(unittest.TestCase):

@@ -175,6 +175,14 @@ FINAL_CAPTURE_MAX_BANK_DEG = 45.0
 FINAL_CAPTURE_BANK_PER_DEG = 3.0
 FINAL_CAPTURE_HEADING_BANK_GAIN = 3.0
 FINAL_APPROACH_HEADING_BANK_GAIN = 3.5
+# Straight legs to the centerline (recovery, initial) hold a crabbed course.
+# The generic 0.8-1.35 heading gains are a 12-21 s heading time constant at
+# 320 kt (tau = V / (g * gain)): in a 15-kt crosswind the jet drifted 100-160 m
+# before the crab took hold (live 2026-10-08; offline crosswind replay). The
+# gain scales with true airspeed for a 6-s time constant at any speed or
+# density altitude, within the final approach's live-flown 3.5.
+COURSE_HOLD_TIME_CONSTANT_S = 6.0
+COURSE_HOLD_STAGES = frozenset({"INITIAL_CAPTURE", "INITIAL"})
 # Final-approach vertical loop: largest vertical-speed reduction asked for at
 # once, and stick per rad/s of pitch-attitude rate (recovery flies 3.0 live).
 FINAL_APPROACH_PUSH_ERROR_LIMIT_MPS = 3.0
@@ -254,6 +262,15 @@ ROLLOUT_INTO_WIND_ROLL_LIMIT = 0.15
 SHORT_RUNWAY_AIMPOINT_FRACTION = 0.12
 SHORT_RUNWAY_MIN_AIMPOINT_FT = 750.0
 LONG_LANDING_TOUCHDOWN_ALLOWANCE_S = 2.0
+
+
+def course_hold_bank_gain(telemetry: Telemetry, minimum: float) -> float:
+    """Heading-to-bank gain for a COURSE_HOLD_TIME_CONSTANT_S heading response."""
+    speed = telemetry.true_airspeed_mps or telemetry.tas_mps or telemetry.ias_mps or 0.0
+    return clamp(
+        speed / (9.80665 * COURSE_HOLD_TIME_CONSTANT_S),
+        minimum, max(minimum, FINAL_APPROACH_HEADING_BANK_GAIN),
+    )
 
 
 def touchdown_aimpoint_ft(runway_length_m: float) -> float:
@@ -720,7 +737,11 @@ class LandingProfileExecutor:
                 else (
                     FINAL_APPROACH_HEADING_BANK_GAIN
                     if guidance.control_stage in {"FINAL", "SHORT_FINAL", "FLARE"}
-                    else None
+                    else (
+                        course_hold_bank_gain(telemetry, LANDING_HEADING_BANK_GAIN)
+                        if guidance.control_stage in COURSE_HOLD_STAGES
+                        else None
+                    )
                 )
             ),
         )
@@ -829,24 +850,21 @@ class LandingProfileExecutor:
             # harness disarms only after pitch, bank, and vertical speed have
             # stabilized; do not hand a high-energy zoom climb to the pilot.
             stage = "GO_AROUND"
-            heading = self.runway.heading_deg
+            heading = (
+                self.runway.heading_deg + self.wind_correction_deg(telemetry)
+            ) % 360.0
             speed = 200.0
             max_bank = 15.0
             gear_down = None
             target_agl = PATTERN_ALTITUDE_AGL_FT
         elif phase in {"SEARCH", "ARMING"}:
             stage = "INITIAL_CAPTURE"
+            heading = self._initial_heading(telemetry, geometry)
         elif phase == "INITIAL":
             if geometry.along_m >= self.break_start_m:
                 self._break_committed = True
             if not self._break_committed:
-                intercept = clamp(
-                    -geometry.lateral_m * INITIAL_INTERCEPT_DEG_PER_M,
-                    -INITIAL_INTERCEPT_LIMIT_DEG, INITIAL_INTERCEPT_LIMIT_DEG,
-                )
-                heading = (
-                    self.runway.heading_deg + intercept + self._wind_correction_deg(telemetry)
-                ) % 360.0
+                heading = self._initial_heading(telemetry, geometry)
             if self._break_committed:
                 stage = "BREAK_ENTRY"
                 heading = (
@@ -971,7 +989,7 @@ class LandingProfileExecutor:
                     FINAL_TURN_ROLLOUT_LEAD_LIMIT_DEG,
                 )
                 heading = (
-                    self.runway.heading_deg + intercept + self._wind_correction_deg(telemetry)
+                    self.runway.heading_deg + intercept + self.wind_correction_deg(telemetry)
                 ) % 360.0
                 target_aoa = FINAL_TURN_AOA_DEG
                 # AoA in bank cannot infer the wings-level landing speed. The
@@ -1019,7 +1037,7 @@ class LandingProfileExecutor:
                 FINAL_CENTERLINE_INTERCEPT_LIMIT_DEG,
             )
             heading = (
-                self.runway.heading_deg + intercept + self._wind_correction_deg(telemetry)
+                self.runway.heading_deg + intercept + self.wind_correction_deg(telemetry)
             ) % 360.0
             speed = self._final_approach_speed_target(telemetry, target_aoa)
             # Field-relative, not radar AGL: terrain under the jet must not move gates.
@@ -1564,7 +1582,7 @@ class LandingProfileExecutor:
             18.0,
         )
         # Crab into a crosswind so the spacing holds without a standing offset.
-        correction = 0.0 if telemetry is None else self._wind_correction_deg(
+        correction = 0.0 if telemetry is None else self.wind_correction_deg(
             telemetry, self.runway.reciprocal_deg,
         )
         return (self.runway.reciprocal_deg + intercept + correction) % 360.0
@@ -1733,7 +1751,16 @@ class LandingProfileExecutor:
             return clamp(observed_target, 135.0, qualified_upper)
         return clamp(self._human_final_speed.median, 135.0, qualified_upper)
 
-    def _wind_correction_deg(
+    def _initial_heading(self, telemetry: Telemetry, geometry: RunwayGeometry) -> float:
+        """Track the extended centerline into the break, crabbed for wind."""
+        intercept = clamp(
+            -geometry.lateral_m * INITIAL_INTERCEPT_DEG_PER_M,
+            -INITIAL_INTERCEPT_LIMIT_DEG, INITIAL_INTERCEPT_LIMIT_DEG,
+        )
+        course = self.runway.heading_deg + intercept
+        return (course + self.wind_correction_deg(telemetry, course)) % 360.0
+
+    def wind_correction_deg(
         self, telemetry: Telemetry, course_deg: float | None = None,
     ) -> float:
         """Crab angle that holds the runway track in the measured crosswind.

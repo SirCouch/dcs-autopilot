@@ -6,7 +6,7 @@ import math
 import re
 import time
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from .control import ControllerConfig, FlightController
 from .f16lt import (
@@ -17,7 +17,12 @@ from .f16lt import (
     F16LTPhaseTracker,
     angle_diff,
 )
-from .landing import LandingGuidance, LandingProfileExecutor
+from .landing import (
+    INITIAL_INTERCEPT_DEG_PER_M,
+    LandingGuidance,
+    LandingProfileExecutor,
+    course_hold_bank_gain,
+)
 from .mission import (
     FEET_TO_METERS,
     NM_M,
@@ -25,12 +30,15 @@ from .mission import (
     Runway,
     RunwayCatalogEntry,
     RunwaySituation,
-    runway_contact_height_m,
-    runway_geometry,
     runway_situation,
 )
 from .models import AxisCommand, FlightDirective, Telemetry, clamp
-from .runway_suitability import isa_density_ratio, runway_rejection
+from .runway_suitability import (
+    PARALLEL_RUNWAY_MAX_ANGLE_DEG,
+    isa_density_ratio,
+    parallel_runway_side,
+    runway_rejection,
+)
 from .safety import SafetyGate, TargetLimits
 
 PROFILE_NAME = "DCS runway recovery + F-16 overhead landing"
@@ -40,16 +48,9 @@ ARRIVAL_START_NM = 12.0
 ARRIVAL_PATH_DEG = 2.0
 RECOVERY_AIRSPEED_KTS = 320.0
 RECOVERY_MAX_BANK_DEG = 25.0
-DEBRIEF_ROLLOUT_MAX_SECONDS = 60.0
-DEBRIEF_ROLLOUT_SOURCE = "DCS export ground rollout after live F16LT debrief"
-LIVE_LOSS_MIRROR_SOURCE = "DCS export F16LT v0.3.0 phase mirror after live trainer state was lost"
-# Airborne pattern phases in which the synchronized mirror may continue if the
-# optional trainer's state disappears. Ground phases keep their stricter
-# debrief handoff, and UPWIND keeps the trainer's go-around semantics.
-# Losing the trainer continues on the synchronized mirror in these phases.
-# On the wheels too: live 2026-10-08 run 8 released control at 112 kt on the
-# rollout when the trainer's state vanished, leaving the jet unsteered and
-# unbraked.
+# Every control phase comes from the pilot's own tracker on DCS export
+# telemetry; see RunwayRecoveryExecutor._effective_mission.
+PILOT_PHASE_SOURCE = "pilot phase tracker on DCS export telemetry"
 # Recovery descent guard. The same flight-path angle sinks faster in thin air
 # (true airspeed is IAS/sqrt(sigma)), so the limit scales with field density
 # altitude as the pattern sink guards do. Arming catches the practice air start
@@ -59,11 +60,6 @@ LIVE_LOSS_MIRROR_SOURCE = "DCS export F16LT v0.3.0 phase mirror after live train
 RECOVERY_MAX_DESCENT_MPS = 12.0
 RECOVERY_ENTRY_GRACE_S = 3.0
 RECOVERY_ENTRY_SINK_ALLOWANCE_MPS = 3.0
-
-LIVE_LOSS_CONTINUABLE_PHASES = frozenset({
-    "ARMING", "INITIAL", "BREAK", "DOWNWIND", "PERCH", "FINAL_TURN", "FINAL", "SHORT_FINAL",
-    "TOUCHDOWN", "ROLLOUT",
-})
 
 
 def normalized_airfield_name(value: str) -> str:
@@ -121,6 +117,15 @@ HEADWIND_TIE_KTS = 1.0
 
 def _threshold_distance(entry: RunwayCatalogEntry, north_m: float, east_m: float) -> float:
     return math.hypot(entry.runway.threshold_x_m - north_m, entry.runway.threshold_z_m - east_m)
+
+
+def _centerline_offset_m(entry: RunwayCatalogEntry, north_m: float, east_m: float) -> float:
+    """Distance right of the runway's extended centerline (negative: left)."""
+    heading = entry.runway.heading_rad
+    return (
+        -(north_m - entry.runway.threshold_x_m) * math.sin(heading)
+        + (east_m - entry.runway.threshold_z_m) * math.cos(heading)
+    )
 
 
 def select_runway(
@@ -236,12 +241,28 @@ def select_runway(
             if (entry.wind_components_kts() or (0.0, 0.0))[0] >= best - HEADWIND_TIE_KTS
         ]
 
-    selected = min(
+    nearest = min(
         candidates,
         key=lambda entry: (
             _threshold_distance(entry, north_m, east_m),
             entry.runway.airbase.casefold(),
             normalized_runway_designator(entry.runway.designator),
+        ),
+    )
+    # DCS gives parallel strips the same designator; take the one the jet is
+    # lined up with, not the nearer threshold. Live 2026-10-08: spawned on
+    # Al Dhafra's right-hand 13, the pilot crossed 1.3 km to the left one.
+    parallel = [
+        entry for entry in candidates
+        if entry.runway.airbase.casefold() == nearest.runway.airbase.casefold()
+        and abs(angle_diff(entry.runway.heading_deg, nearest.runway.heading_deg))
+        <= PARALLEL_RUNWAY_MAX_ANGLE_DEG
+    ]
+    selected = min(
+        parallel,
+        key=lambda entry: (
+            abs(_centerline_offset_m(entry, north_m, east_m)),
+            _threshold_distance(entry, north_m, east_m),
         ),
     )
     if airbase.strip() and designator.strip():
@@ -263,6 +284,14 @@ def select_runway(
             basis += "; most-into-wind direction"
     elif not designator.strip():
         basis += "; wind unavailable, nearest directional threshold"
+    if len(parallel) > 1:
+        others_side = parallel_runway_side(selected, tuple(parallel))
+        side = {"left": "right", "right": "left"}.get(others_side or "", "center")
+        basis += (
+            f"; {side} of {len(parallel)} parallel runways, "
+            f"the extended centerline nearest the jet "
+            f"({abs(_centerline_offset_m(selected, north_m, east_m)):.0f} m)"
+        )
     return selected, basis
 
 
@@ -279,12 +308,15 @@ class RecoveryGuidance:
     distance_to_initial_nm: float
     bearing_to_initial_deg: float
     landing_guidance: LandingGuidance | None = None
+    # A matching trainer script's own phase, reported only.
+    live_trainer_phase: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
             "name": PROFILE_NAME,
             "trainer_phase": self.trainer_phase,
             "phase_source": self.phase_source,
+            "live_trainer_phase": self.live_trainer_phase,
             "control_stage": self.control_stage,
             "target": self.directive.as_dict(),
             "maximum_bank_deg": self.max_bank_deg,
@@ -371,11 +403,9 @@ class RunwayRecoveryExecutor:
         self._alignment_committed = False
         self._pattern_committed = False
         self._handed_off = False
-        self._live_state_seen = False
-        self._debrief_rollout_identity: tuple[str, str, str] | None = None
-        self._debrief_rollout_time_s: float | None = None
+        self._live_trainer_phase: str | None = None
         self._current_phase = "SEARCH"
-        self._phase_source = "DCS export F16LT v0.3.0 phase mirror"
+        self._phase_source = PILOT_PHASE_SOURCE
         self._last_guidance: RecoveryGuidance | None = None
         self._entry_time_s: float | None = None
         self._entry_vertical_speed_mps = 0.0
@@ -404,11 +434,9 @@ class RunwayRecoveryExecutor:
         self._alignment_committed = False
         self._pattern_committed = False
         self._handed_off = False
-        self._live_state_seen = False
-        self._debrief_rollout_identity = None
-        self._debrief_rollout_time_s = None
+        self._live_trainer_phase = None
         self._current_phase = "SEARCH"
-        self._phase_source = "DCS export F16LT v0.3.0 phase mirror"
+        self._phase_source = PILOT_PHASE_SOURCE
         self._last_guidance = None
         self._entry_time_s = None
         self._entry_vertical_speed_mps = 0.0
@@ -430,10 +458,8 @@ class RunwayRecoveryExecutor:
                 "arrival_path_deg": ARRIVAL_PATH_DEG,
             },
             "phase_authority": (
-                "matching live F16LT v0.3.0 state when available; otherwise the "
-                "tested export-telemetry mirror of the embedded gates; a confirmed "
-                "ground rollout may finish for up to 60 model seconds after live "
-                "debrief, with fresh mission data and the same physical runway"
+                "the pilot's own phase tracker on DCS export telemetry, in any "
+                "mission; a matching F16LT trainer's phase is reported, never obeyed"
             ),
             "terrain_limit": (
                 "decoded splat classes provide map context only; current DCS AGL is the "
@@ -457,102 +483,6 @@ class RunwayRecoveryExecutor:
             return None
         return mission
 
-    @staticmethod
-    def _mission_identity(mission: MissionState) -> tuple[str, str, str]:
-        return mission.player, mission.unit_type, mission.text("state_source")
-
-    def _same_rollout_runway(self, other: Runway, *, allow_reciprocal: bool = False) -> bool:
-        """Require the same pavement, not just the wider airborne phase match."""
-        if (
-            allow_reciprocal
-            and abs(angle_diff(self.runway.heading_deg, other.reciprocal_deg)) <= 0.1
-        ):
-            # The nearby catalogue can retain only the opposite directional
-            # threshold during rollout. Compare both physical endpoints; a
-            # different parallel runway with the same number still fails.
-            other = replace(
-                other,
-                heading_deg=other.reciprocal_deg,
-                threshold_x_m=other.threshold_x_m + math.cos(other.heading_rad) * other.length_m,
-                threshold_y_m=other.surface_elevation_m(other.length_m),
-                threshold_z_m=other.threshold_z_m + math.sin(other.heading_rad) * other.length_m,
-                end_y_m=other.threshold_y_m,
-            )
-        return bool(
-            math.dist(
-                (self.runway.threshold_x_m, self.runway.threshold_y_m,
-                 self.runway.threshold_z_m),
-                (other.threshold_x_m, other.threshold_y_m, other.threshold_z_m),
-            ) <= 1.0
-            and abs(angle_diff(self.runway.heading_deg, other.heading_deg)) <= 0.1
-            and abs(self.runway.width_m - other.width_m) <= 1.0
-            and abs(self.runway.length_m - other.length_m) <= 1.0
-            and abs(
-                self.runway.surface_elevation_m(self.runway.length_m)
-                - other.surface_elevation_m(other.length_m)
-            ) <= 1.0
-        )
-
-    def _ground_rollout_sample(self, telemetry: Telemetry) -> bool:
-        """Bound the debrief handoff to settled contact on the selected runway."""
-        if (
-            telemetry.position_m is None
-            or telemetry.agl_m is None
-            or not 0.0 <= telemetry.agl_m <= 10.0 * FEET_TO_METERS
-            or telemetry.vertical_speed_mps is None
-            or not abs(telemetry.vertical_speed_mps) <= 120.0 * FEET_TO_METERS / 60.0
-            or telemetry.ground_speed_kts is None
-            or not 0.0 <= telemetry.ground_speed_kts <= 220.0
-            or telemetry.gear_down is not True
-            or self.landing.go_around_reason is not None
-        ):
-            return False
-        geometry = runway_geometry(self.runway, telemetry)
-        height_m = runway_contact_height_m(self.runway, telemetry, geometry.along_m)
-        return bool(
-            0.0 <= geometry.along_m <= self.runway.length_m
-            and abs(geometry.lateral_m) <= self.runway.width_m / 2.0
-            and height_m is not None
-            and 0.0 <= height_m <= 10.0 * FEET_TO_METERS
-        )
-
-    def _debrief_rollout_mission(
-        self, telemetry: Telemetry, mission: MissionState, *, advance: bool
-    ) -> MissionState | None:
-        # F16LT clears its selected runway six seconds after DEBRIEF, even
-        # when its rollout timer finished grading above 100 kt. This is only
-        # continuation of an already-owned ground rollout, never a new arm.
-        # FlightSession rejects stale mission data before calling update; do
-        # not cache MissionState or extend that freshness deadline here.
-        started = self._debrief_rollout_time_s
-        if (
-            started is None
-            or not 0.0 <= telemetry.model_time - started <= DEBRIEF_ROLLOUT_MAX_SECONDS
-            or not mission.active
-            or mission.version != "0.3.0"
-            or self._mission_identity(mission) != self._debrief_rollout_identity
-            or mission.ownship_in_air is True
-            or not self._ground_rollout_sample(telemetry)
-        ):
-            return None
-        selected = mission.runway()
-        if selected is not None and not self._same_rollout_runway(selected):
-            return None
-        if not any(
-            self._same_rollout_runway(entry.runway, allow_reciprocal=True)
-            for entry in mission.nearby_runways()
-        ):
-            return None
-        if advance and self._contact_detector.update(telemetry):
-            return None
-        self._phase_source = DEBRIEF_ROLLOUT_SOURCE
-        return MissionState(
-            sequence=mission.sequence,
-            received_at=mission.received_at,
-            active=mission.active,
-            fields={**mission.fields, "phase": "DEBRIEF", "state_source": self._phase_source},
-        )
-
     def _mirrored_mission(
         self, telemetry: Telemetry, mission: MissionState | None, *, advance: bool
     ) -> MissionState:
@@ -568,7 +498,7 @@ class RunwayRecoveryExecutor:
             fields={
                 "phase": self._phase_tracker.phase,
                 "version": "0.3.0",
-                "state_source": "DCS export F16LT v0.3.0 phase mirror",
+                "state_source": PILOT_PHASE_SOURCE,
             },
         )
 
@@ -579,64 +509,16 @@ class RunwayRecoveryExecutor:
         *,
         advance: bool,
     ) -> MissionState:
+        """The pilot's own phase, from DCS export telemetry alone.
+
+        A trainer script in the mission (F16LT) is reported, never obeyed: the
+        pilot must land the same way in any .miz on any map, whatever scripts
+        the mission or server carries. Live, the trainer held no runway at
+        arm, lost its state on the rollout, and could hold the pilot in its
+        own arming gates.
+        """
         live = self._matching_live_mission(mission)
-        if (
-            self._live_state_seen
-            and self._pattern_committed
-            and self._current_phase in {"TOUCHDOWN", "ROLLOUT", "DEBRIEF"}
-            and mission is not None
-            and mission.phase == "SEARCH"
-        ):
-            rollout = self._debrief_rollout_mission(telemetry, mission, advance=advance)
-            if rollout is not None:
-                return rollout
-            # A SEARCH reset must not fall through to INITIAL_CAPTURE even
-            # if the raw grader briefly retains its selected runway fields.
-            live = None
-        if live is not None:
-            self._live_state_seen = True
-            self._phase_source = "live F16LT v0.3.0 mission state"
-            if advance:
-                in_air = self._contact_detector.update(telemetry)
-                # Keep the mirror consuming samples and aligned to the trainer.
-                self._phase_tracker.update(
-                    telemetry,
-                    in_air=in_air if live.ownship_in_air is None else live.ownship_in_air,
-                )
-                self._phase_tracker.synchronize(live.phase, telemetry.model_time)
-                identity = self._mission_identity(live)
-                live_runway = live.runway()
-                if (
-                    live.phase == "DEBRIEF"
-                    and live_runway is not None
-                    and self._same_rollout_runway(live_runway)
-                    and self._last_guidance is not None
-                    and self._last_guidance.control_stage in {"ROLLOUT", "STOPPED"}
-                    and not in_air
-                    and live.ownship_in_air is not True
-                    and all(identity)
-                    and self._ground_rollout_sample(telemetry)
-                    and self._debrief_rollout_time_s is None
-                ):
-                    self._debrief_rollout_identity = identity
-                    self._debrief_rollout_time_s = telemetry.model_time
-            return live
-        if self._live_state_seen and self._pattern_committed:
-            # DEBRIEF is the trainer's grade of a rollout still in progress.
-            current = "ROLLOUT" if self._current_phase == "DEBRIEF" else self._current_phase
-            if (
-                current in LIVE_LOSS_CONTINUABLE_PHASES
-                and self._phase_tracker.phase == current
-            ):
-                # The trainer is an optional enrichment: the synchronized mirror
-                # continues this pattern or rollout from the same phase.
-                self._phase_source = LIVE_LOSS_MIRROR_SOURCE
-                return self._mirrored_mission(telemetry, mission, advance=advance)
-            raise ValueError(
-                "matching live F16LT state disappeared during the committed pattern"
-            )
-        self._live_state_seen = False
-        self._phase_source = "DCS export F16LT v0.3.0 phase mirror"
+        self._live_trainer_phase = None if live is None else live.phase
         return self._mirrored_mission(telemetry, mission, advance=advance)
 
     def _update_handoff(self, phase: str) -> None:
@@ -662,12 +544,16 @@ class RunwayRecoveryExecutor:
         if distance_nm <= INITIAL_POINT_CAPTURE_RADIUS_NM:
             self._alignment_committed = True
         if self._alignment_committed:
-            intercept = clamp(-situation.geometry.lateral_nm * 12.0, -20.0, 20.0)
-            heading = (self.runway.heading_deg + intercept) % 360.0
+            # The initial's intercept law; 12 degrees per nm was a 54-s
+            # lateral time constant at 320 kt.
+            intercept = clamp(
+                -situation.geometry.lateral_m * INITIAL_INTERCEPT_DEG_PER_M, -20.0, 20.0,
+            )
+            course = self.runway.heading_deg + intercept
             stage = "RUNWAY_ALIGNMENT"
             max_bank = 20.0
         else:
-            heading = bearing
+            course = bearing
             stage = (
                 "RECOVERY_ENROUTE"
                 if distance_nm > ARRIVAL_START_NM
@@ -688,6 +574,10 @@ class RunwayRecoveryExecutor:
                 self.cruise_altitude_ft,
             )
         )
+        # Crab into the measured wind so the ground track, not the nose,
+        # follows the course; a 15-kt crosswind otherwise slid the jet 100 m
+        # or more off the initial.
+        heading = (course + self.landing.wind_correction_deg(telemetry, course)) % 360.0
         directive = FlightDirective(
             heading_deg=heading,
             altitude_ft=altitude_ft,
@@ -706,6 +596,7 @@ class RunwayRecoveryExecutor:
             initial_point_east_m=initial_east,
             distance_to_initial_nm=distance_nm,
             bearing_to_initial_deg=bearing,
+            live_trainer_phase=self._live_trainer_phase,
         )
 
     def _landing_recovery_guidance(
@@ -733,6 +624,7 @@ class RunwayRecoveryExecutor:
                 math.degrees(math.atan2(delta_east, delta_north)) % 360.0
             ),
             landing_guidance=landing,
+            live_trainer_phase=self._live_trainer_phase,
         )
 
     def guidance(
@@ -770,6 +662,9 @@ class RunwayRecoveryExecutor:
             )
             return command
 
+        # The landing executor owns the wind and weight estimates; feed it
+        # before handoff so the navigation legs can crab.
+        self.landing.airframe.update(telemetry)
         guidance = self._navigation_guidance(telemetry, effective)
         self._last_guidance = guidance
         return self.navigation_controller.update(
@@ -777,6 +672,9 @@ class RunwayRecoveryExecutor:
             guidance.directive,
             dt=dt,
             max_bank_deg=guidance.max_bank_deg,
+            heading_bank_gain=course_hold_bank_gain(
+                telemetry, self.navigation_controller.config.heading_bank_gain,
+            ),
         )
 
     def arming_failure(
