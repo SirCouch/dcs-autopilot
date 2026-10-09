@@ -16,7 +16,7 @@ from unittest import mock
 from lift_turn_plant import LiftLimitedTurnPlant, one_g_cas_kts
 
 from dcs_ai_pilot.airframe import AirframeEstimator
-from dcs_ai_pilot.f16lt import DOWNWIND_SPACING_NM, final_entry_gate_met
+from dcs_ai_pilot.f16lt import DOWNWIND_SPACING_NM, final_entry_gate_met, perch_gate_met
 from dcs_ai_pilot.landing import (
     FINAL_TURN_LIFT_LIMIT_AOA_DEG,
     LandingProfileExecutor,
@@ -180,9 +180,91 @@ class MeasuredTurnTests(unittest.TestCase):
         with mock.patch.object(
             LandingProfileExecutor, "_measured_one_g_cas_kts", lambda self, aoa: None,
         ):
-            outcome = fly_final_turn(live_entry(), primed(live_entry()))
+            # Thrust for height at the AoA limit alone already saves the turn,
+            # even with the weight unknown.
+            rescued = fly_final_turn(live_entry(), primed(live_entry()))
+            with mock.patch.object(
+                LandingProfileExecutor, "_final_turn_energy_speed_kts",
+                lambda self, telemetry, speed_kts, target_agl_ft: speed_kts,
+            ):
+                outcome = fly_final_turn(live_entry(), primed(live_entry()))
         self.assertIn("heading error", outcome["go_around"] or "")
         self.assertGreater(outcome["maximum_aoa_deg"], 14.0)
+        self.assertIsNone(rescued["go_around"])
+        self.assertGreater(rescued["final_agl_ft"], 300.0)
+
+
+
+def learned_right_traffic(weight_lb: float, lateral_m: float, along_m: float = -1_141.0,
+                          heading_deg: float = 172.1) -> tuple[LiftLimitedTurnPlant,
+                                                               LandingProfileExecutor]:
+    """Live 2026-10-08 19:13 slot 2 at DOWNWIND entry, rotated to runway 000.
+
+    Right traffic, wind toward 340 at 14.9 m/s (here -12.6 north, -7.9 east):
+    it pushes the jet toward the runway during the break and the final turn.
+    Lift is learned on a gear-down leg first, as live.
+    """
+    profile = LandingProfileExecutor(RUNWAY, traffic_side="right")
+    calibration = LiftLimitedTurnPlant(
+        weight_lb=weight_lb, along_m=0.0, lateral_m=3_000.0, heading_deg=180.0,
+        agl_ft=1_300.0, ias_kts=205.0, wind_north_mps=-12.6, wind_east_mps=-7.9,
+    )
+    for sequence in range(200):
+        profile.airframe.update(calibration.telemetry(sequence))
+        calibration.time_s += 0.05
+    plant = LiftLimitedTurnPlant(
+        weight_lb=weight_lb, along_m=along_m, lateral_m=lateral_m, heading_deg=heading_deg,
+        agl_ft=1_313.0, ias_kts=229.0, wind_north_mps=-12.6, wind_east_mps=-7.9,
+        vertical_speed_fpm=363.0,
+    )
+    plant.time_s = calibration.time_s
+    profile._break_committed = True
+    profile._break_rollout_complete = True
+    return plant, profile
+
+
+class HeavyRightTrafficTests(unittest.TestCase):
+    """Live 2026-10-08, 34,800 lb, right traffic: the break came out 600 m
+    inside the downwind schedule, the turn needed more lift than the wing had
+    at the 230-kt cap, and the jet sank 300 ft below the turn schedule."""
+
+    def test_capped_heavy_design_turn_banks_less(self) -> None:
+        _plant, heavy = learned_right_traffic(34_830.0, 2_906.0)
+        speed, bank = heavy._final_turn_design()
+        self.assertEqual(speed, 230.0)
+        self.assertAlmostEqual(bank, 41.2, delta=1.0)
+        _plant, normal = learned_right_traffic(30_600.0, 2_906.0)
+        self.assertEqual(normal._final_turn_design()[1], 45.0)
+
+    def test_short_downwind_extends_instead_of_turning(self) -> None:
+        plant, profile = learned_right_traffic(34_830.0, 2_906.0)
+        spacing = profile._downwind_spacing_m()
+        for short_m, stage in ((600.0, "DOWNWIND_CAPTURE"), (100.0, "FINAL_TURN")):
+            with self.subTest(short_m=short_m):
+                plant, profile = learned_right_traffic(
+                    34_830.0, spacing - short_m, along_m=-(spacing - short_m), heading_deg=180.0,
+                )
+                guidance = profile.guidance(plant.telemetry(200), mission("FINAL_TURN"))
+                self.assertEqual(guidance.control_stage, stage)
+
+    def test_live_heavy_right_traffic_pattern_reaches_final(self) -> None:
+        plant, profile = learned_right_traffic(34_830.0, 2_906.0)
+        phase, final_state = "DOWNWIND", None
+        for sequence in range(200, 3_200):
+            command = profile.update(plant.telemetry(sequence), mission(phase), dt=0.05)
+            self.assertIsNone(profile.last_guidance.go_around_reason)
+            plant.step(command, 0.05)
+            geometry = runway_geometry(RUNWAY, plant.telemetry(sequence))
+            if phase == "DOWNWIND" and perch_gate_met(geometry):
+                phase = "FINAL_TURN"
+            elif phase == "FINAL_TURN" and final_entry_gate_met(
+                geometry, math.degrees(plant.bank),
+            ):
+                final_state = (plant.height_m / 0.3048, geometry.lateral_m)
+                break
+        assert final_state is not None
+        self.assertGreater(final_state[0], 450.0)
+        self.assertLess(abs(final_state[1]), 120.0)
 
 
 if __name__ == "__main__":

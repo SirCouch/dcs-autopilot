@@ -71,9 +71,15 @@ INITIAL_INTERCEPT_DEG_PER_M = 0.03
 INITIAL_INTERCEPT_LIMIT_DEG = 15.0
 DOWNWIND_CAPTURE_HEADING_TOLERANCE_DEG = 15.0
 DOWNWIND_CAPTURE_SPACING_TOLERANCE_NM = 0.25
+# Short of the scheduled spacing the turn must tighten past its design bank;
+# the wing holds little more (see _downwind_capture_ready), so only this much.
+DOWNWIND_CAPTURE_SHORT_TOLERANCE_NM = 0.1
 DOWNWIND_CAPTURE_MAX_IAS_KTS = 230.0
 DOWNWIND_CAPTURE_MAX_BANK_DEG = 25.0
-DOWNWIND_SPACING_INTERCEPT_GAIN = 24.0
+# The initial's 0.03 deg/m (about 56 deg/NM). At the old 24 deg/NM the
+# spacing converged with a 37-s time constant at 230 kt, slower than the
+# 15-36 s of downwind after a wind-narrowed break (live 2026-10-08).
+DOWNWIND_SPACING_INTERCEPT_GAIN = INITIAL_INTERCEPT_DEG_PER_M * NM_M
 BREAK_ROLLOUT_MAX_BANK_DEG = 45.0
 BREAK_ROLLOUT_HEADING_LEAD_DEG = 6.0
 BREAK_ROLLOUT_RELEASE_DEG = 8.0
@@ -192,7 +198,7 @@ COURSE_HOLD_TIME_CONSTANT_S = 6.0
 TRAFFIC_TURN_LEAD_DEG = 120.0
 TRAFFIC_TURN_REVERSAL_DEG = 45.0
 TRAFFIC_TURN_STAGES = frozenset({"BREAK_ENTRY", "CLOSED_BREAK_ENTRY", "BREAK", "FINAL_TURN"})
-COURSE_HOLD_STAGES = frozenset({"INITIAL_CAPTURE", "INITIAL"})
+COURSE_HOLD_STAGES = frozenset({"INITIAL_CAPTURE", "INITIAL", "DOWNWIND", "DOWNWIND_CAPTURE"})
 # Final-approach vertical loop: largest vertical-speed reduction asked for at
 # once, and stick per rad/s of pitch-attitude rate (recovery flies 3.0 live).
 FINAL_APPROACH_PUSH_ERROR_LIMIT_MPS = 3.0
@@ -985,6 +991,10 @@ class LandingProfileExecutor:
                 speed = self._downwind_speed_kts(telemetry)
                 max_bank = DOWNWIND_CAPTURE_MAX_BANK_DEG
                 gear_down = True
+                if self._break_rollout_complete:
+                    # An extended downwind holds the turn-entry height it
+                    # already descended to.
+                    target_agl = FINAL_TURN_ENTRY_AGL_FT
             else:
                 stage = "FINAL_TURN"
                 # Lead the rollout toward runway heading.  Signed lineup is
@@ -1024,6 +1034,7 @@ class LandingProfileExecutor:
                         / FEET_TO_METERS
                     )
                     target_agl = max(glidepath_agl, target_agl)
+                speed = self._final_turn_energy_speed_kts(telemetry, speed, target_agl)
         elif phase in {"FINAL", "SHORT_FINAL"}:
             stage = "FINAL"
             target_aoa = FINAL_TURN_AOA_DEG
@@ -1532,19 +1543,63 @@ class LandingProfileExecutor:
         bank = math.degrees(math.acos(1.0 / load)) if load > 1.0 else 0.0
         return max(FINAL_TURN_LIFT_MIN_BANK_DEG, bank)
 
+    def _final_turn_energy_speed_kts(
+        self, telemetry: Telemetry, speed_kts: float, target_agl_ft: float,
+    ) -> float:
+        """Below the turn's height schedule at the AoA limit, ask thrust for it.
+
+        As on final (FINAL_ENERGY_HEIGHT_LIMIT_FT), only thrust can stop the
+        sink once the wing is at its working AoA; height below the schedule
+        counts as speed to add. Live 2026-10-08 (34,800 lb, right traffic) the
+        speed-only throttle fell 0.38 -> 0.12 while the jet sat at 13.5 degrees
+        AoA, 300 ft below the turn schedule and sinking 2,470 fpm.
+        """
+        height_ft = gate_height_ft(self.runway, telemetry)
+        if (
+            height_ft is None or telemetry.ias_kts is None or telemetry.aoa_rad is None
+            or math.degrees(telemetry.aoa_rad) < FINAL_ENERGY_HEIGHT_MIN_AOA_DEG
+        ):
+            return speed_kts
+        deficit_ft = clamp(target_agl_ft - height_ft, 0.0, FINAL_ENERGY_HEIGHT_LIMIT_FT)
+        return min(
+            speed_kts + deficit_ft / (max(telemetry.ias_kts, 100.0) * FEET_PER_KT_PER_KT),
+            max(speed_kts, FINAL_TURN_MAX_SPEED_KTS),
+        )
+
+    def _final_turn_design(self) -> tuple[float, float] | None:
+        """Design final turn (CAS kt, bank deg) for the measured weight.
+
+        45 degrees at the design AoA, unless that needs more than
+        FINAL_TURN_MAX_SPEED_KTS: then the capped speed and the bank the design
+        AoA holds there. Live 2026-10-08 (34,800 lb) a 45-degree design at the
+        capped 225-230 kt needed 12.6 degrees AoA just to stay level; the
+        stick reached its 0.55 limit at 1.49 g and the jet sank 300 ft below
+        the turn schedule with no lift left to stop it.
+        """
+        one_g = self._measured_one_g_cas_kts(self._final_turn_design_aoa_deg())
+        if one_g is None:
+            return None
+        bank_deg = FINAL_TURN_DESIGN_BANK_DEG
+        speed = one_g / math.sqrt(math.cos(math.radians(bank_deg)))
+        if speed > FINAL_TURN_MAX_SPEED_KTS:
+            speed = FINAL_TURN_MAX_SPEED_KTS
+            load = (speed / one_g) ** 2
+            bank_deg = max(
+                FINAL_TURN_LIFT_MIN_BANK_DEG,
+                math.degrees(math.acos(1.0 / load)) if load > 1.0 else 0.0,
+            )
+        return speed, bank_deg
+
     def _final_turn_speed_kts(self, floor_kts: float, course_offset_deg: float) -> float:
         """Hold the design AoA in the design bank, then taper to final speed.
 
         The 1-g on-speed in a 45-degree bank asks for 1.41 g at that speed's
         AoA. Live, the throttle cut to 0.19 to slow to it and the jet sank.
         """
-        one_g = self._measured_one_g_cas_kts(self._final_turn_design_aoa_deg())
-        if one_g is None:
+        design = self._final_turn_design()
+        if design is None:
             return floor_kts
-        turn = max(floor_kts, min(
-            one_g / math.sqrt(math.cos(math.radians(FINAL_TURN_DESIGN_BANK_DEG))),
-            FINAL_TURN_MAX_SPEED_KTS,
-        ))
+        turn = max(floor_kts, design[0])
         fraction = clamp(
             (course_offset_deg - FINAL_TURN_SPEED_TAPER_END_DEG)
             / (FINAL_TURN_SPEED_TAPER_START_DEG - FINAL_TURN_SPEED_TAPER_END_DEG),
@@ -1562,21 +1617,21 @@ class LandingProfileExecutor:
     def _downwind_spacing_m(self) -> float:
         """Downwind spacing whose design turn ends on centerline.
 
-        The design turn's air radius is V^2 / (g sin 45) for the 1-g true
-        airspeed V at the design AoA, so it grows with weight and density
-        altitude. Wind carrying the jet away from the runway during the turn
+        The design turn's air radius is V^2 / (g tan bank) for its true
+        airspeed and bank (_final_turn_design), so it grows with weight and
+        density altitude. Wind carrying the jet away from the runway during the turn
         shortens the spacing it needs; toward the runway lengthens it. Never
         tighter than the grader's 1.2 NM.
         """
         floor = DOWNWIND_SPACING_NM * NM_M
-        one_g = self._measured_one_g_cas_kts(self._final_turn_design_aoa_deg())
-        if one_g is None:
+        design = self._final_turn_design()
+        if design is None:
             return floor
+        speed_kts, bank_deg = design
         sigma = self.airframe.density_ratio or isa_density_ratio(self.runway.threshold_y_m)
-        airspeed = one_g / MPS_TO_KNOTS / math.sqrt(sigma)
-        bank = math.radians(FINAL_TURN_DESIGN_BANK_DEG)
-        radius = airspeed * airspeed / (9.80665 * math.sin(bank))
-        turn_time_s = math.pi * radius / (airspeed / math.sqrt(math.cos(bank)))
+        airspeed = speed_kts / MPS_TO_KNOTS / math.sqrt(sigma)
+        radius = airspeed * airspeed / (9.80665 * math.tan(math.radians(bank_deg)))
+        turn_time_s = math.pi * radius / airspeed
         spacing = (
             2.0 * radius + self.runway.width_m * FINAL_TURN_ROLLOUT_BUFFER_WIDTHS
             - self._outward_wind_mps() * turn_time_s
@@ -1607,14 +1662,18 @@ class LandingProfileExecutor:
         if telemetry.heading_deg is None or telemetry.ias_kts is None:
             return False
         heading_error = abs(angle_diff(telemetry.heading_deg, self.runway.reciprocal_deg))
-        # Anywhere from the grader's 1.2 NM out to the scheduled spacing is an
-        # established downwind; the capture heading keeps steering toward the
-        # schedule until the perch.
+        # Established within the tolerance of the scheduled spacing (at least
+        # the grader's 1.2 NM). Short of it, the jet extends the downwind
+        # rather than turn early: live 2026-10-08 (34,800 lb, right traffic,
+        # wind pushing the break inward) reached the perch 600 m inside its
+        # 3,676-m schedule, and the tighter turn needed more lift than the
+        # wing had; it sank 300 ft below the turn schedule.
         spacing_nm = geometry.lateral_m * self.side / NM_M
+        scheduled_nm = self._downwind_spacing_m() / NM_M
         spacing_error_nm = max(
-            DOWNWIND_SPACING_NM - spacing_nm,
-            spacing_nm - self._downwind_spacing_m() / NM_M,
-            0.0,
+            spacing_nm - scheduled_nm,
+            (scheduled_nm - spacing_nm)
+            * DOWNWIND_CAPTURE_SPACING_TOLERANCE_NM / DOWNWIND_CAPTURE_SHORT_TOLERANCE_NM,
         )
         bank_deg = abs(math.degrees(telemetry.bank_rad or 0.0))
         return (

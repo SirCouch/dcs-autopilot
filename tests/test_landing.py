@@ -2271,7 +2271,8 @@ class LandingProfileTests(unittest.TestCase):
         command = profile.update(premature, mission("FINAL_TURN"), dt=0.05)
 
         self.assertEqual(guidance.control_stage, "DOWNWIND_CAPTURE")
-        self.assertAlmostEqual(guidance.directive.heading_deg, 180.5, delta=0.25)
+        # 0.021 NM inside the 1.2-NM spacing at 0.03 deg/m: 1.2 degrees outward.
+        self.assertAlmostEqual(guidance.directive.heading_deg, 181.17, delta=0.25)
         self.assertLess(command.roll, 0.0)
         self.assertEqual(guidance.directive.airspeed_kts, 200.0)
 
