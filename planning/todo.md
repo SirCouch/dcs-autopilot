@@ -305,8 +305,32 @@ Evidence gathered first (2026-10-05):
   capped 3.5. Offline replay: 100 m -> under 5 m.
 - [x] Any .miz: the pilot's own export-telemetry phase tracker drives every
   phase; a trainer script is reported (`live_trainer_phase`), never obeyed.
-- [ ] Live: slot 2 must land on the RIGHT 13 (right traffic, see 5.5), then
-  slot 6, then Kerman (4) and Lavan (5) regressions.
+- [x] Live slot 2 (34,800 lb) LANDED AND STOPPED on the RIGHT 13 (2026-10-08
+  20:46, 3505a89): touchdown 107 m, 4 m off centerline, brakes from 94 kt,
+  405 m left. Four attempts to get there, each a new generic fault:
+  1. 757a0a9: right traffic needed a 185-degree crabbed final turn; the
+     controller took the shorter (wrong) way. Pattern turns now go the
+     traffic way past 180 degrees.
+  2. 28943e3: the wind-narrowed break left the downwind 600 m inside its
+     schedule and any spacing past 1.2 NM counted as established; the
+     tight turn ran out of lift (13.5 deg AoA, stick at limit, throttle
+     cut by the tapering speed target), 300 ft low. Now: extend the
+     downwind to within 0.1 NM of schedule (bounded 2 NM past the perch),
+     0.03 deg/m spacing intercept with course-hold gain, design bank from
+     lift when the 230-kt cap binds (41 deg at 34,800 lb), thrust for
+     height at the AoA limit in the turn. Lift-plant replay of the live
+     downwind: go-around -> final at 589 ft, 61 m.
+  3. 3505a89: a fixed 230-kt established gate never passed at the heavy
+     jet's 230-kt target (230.4-230.5); a 922-ms dcs.log read then aged the
+     relay state and disarmed. Gate follows the target (+5 kt); the
+     recovery no longer needs relay state once armed (gets None, not stale).
+- [x] 173f4e2: slot 1 regression disarmed at the DOWNWIND phase boundary
+  (BREAK_ROLLOUT stage at its 45-degree cap, envelope 45, bank 45.2). The
+  envelope allows the roll-out cap + 10 while the roll-out is in progress.
+- [ ] Live: re-fly slot 1 (left 13, regression), then slot 6, Kerman (4)
+  and Lavan (5). The F16LT trainer now only grades (it scored the heavy
+  1.62-NM downwind 0/100; its touchdown point disagrees with ours by
+  ~820 ft, likely its own threshold).
 
 ### 5.5 Open: final-turn roll-out timing (right traffic, Abu Dhabi)
 - [ ] Two of three live Abu Dhabi patterns (right traffic) arrived at FINAL
