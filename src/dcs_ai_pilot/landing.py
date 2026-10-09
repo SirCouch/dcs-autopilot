@@ -74,6 +74,14 @@ DOWNWIND_CAPTURE_SPACING_TOLERANCE_NM = 0.25
 # Short of the scheduled spacing the turn must tighten past its design bank;
 # the wing holds little more (see _downwind_capture_ready), so only this much.
 DOWNWIND_CAPTURE_SHORT_TOLERANCE_NM = 0.1
+# The downwind may extend this far past the perch point (threshold 45 degrees
+# aft) to reach its spacing; beyond it the turn starts at whatever spacing it
+# has, above the grader's 1.2 NM, and the lift and energy laws take over.
+DOWNWIND_MAX_EXTENSION_NM = 2.0
+# Established below the downwind speed target plus this margin. A fixed
+# 230-kt gate never passed live 2026-10-08 when the heavy jet's target was
+# 230 kt and it held 230.4-230.5.
+DOWNWIND_CAPTURE_SPEED_MARGIN_KTS = 5.0
 DOWNWIND_CAPTURE_MAX_IAS_KTS = 230.0
 DOWNWIND_CAPTURE_MAX_BANK_DEG = 25.0
 # The initial's 0.03 deg/m (about 56 deg/NM). At the old 24 deg/NM the
@@ -1670,16 +1678,25 @@ class LandingProfileExecutor:
         # wing had; it sank 300 ft below the turn schedule.
         spacing_nm = geometry.lateral_m * self.side / NM_M
         scheduled_nm = self._downwind_spacing_m() / NM_M
+        short_scale = DOWNWIND_CAPTURE_SPACING_TOLERANCE_NM / DOWNWIND_CAPTURE_SHORT_TOLERANCE_NM
+        past_perch_nm = (-geometry.along_m - abs(geometry.lateral_m)) / NM_M
+        if past_perch_nm > DOWNWIND_MAX_EXTENSION_NM:
+            # Extended as far as it may: turn from anywhere outside 1.2 NM.
+            scheduled_nm = min(scheduled_nm, max(spacing_nm, DOWNWIND_SPACING_NM))
+            short_scale = 1.0
         spacing_error_nm = max(
             spacing_nm - scheduled_nm,
-            (scheduled_nm - spacing_nm)
-            * DOWNWIND_CAPTURE_SPACING_TOLERANCE_NM / DOWNWIND_CAPTURE_SHORT_TOLERANCE_NM,
+            (scheduled_nm - spacing_nm) * short_scale,
         )
         bank_deg = abs(math.degrees(telemetry.bank_rad or 0.0))
+        speed_limit_kts = max(
+            DOWNWIND_CAPTURE_MAX_IAS_KTS,
+            self._downwind_speed_kts(telemetry) + DOWNWIND_CAPTURE_SPEED_MARGIN_KTS,
+        )
         return (
             heading_error <= DOWNWIND_CAPTURE_HEADING_TOLERANCE_DEG
             and spacing_error_nm <= DOWNWIND_CAPTURE_SPACING_TOLERANCE_NM
-            and telemetry.ias_kts <= DOWNWIND_CAPTURE_MAX_IAS_KTS
+            and telemetry.ias_kts <= speed_limit_kts
             and bank_deg <= DOWNWIND_CAPTURE_MAX_BANK_DEG
         )
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 from lift_turn_plant import LiftLimitedTurnPlant, one_g_cas_kts
@@ -22,6 +23,7 @@ from dcs_ai_pilot.landing import (
     LandingProfileExecutor,
 )
 from dcs_ai_pilot.mission import NM_M, MissionState, Runway, runway_geometry
+from dcs_ai_pilot.models import MPS_TO_KNOTS
 
 RUNWAY = Runway(
     airbase="Al Dhafra AFB", designator="13", heading_deg=0.0, width_m=60.0,
@@ -246,6 +248,31 @@ class HeavyRightTrafficTests(unittest.TestCase):
                 )
                 guidance = profile.guidance(plant.telemetry(200), mission("FINAL_TURN"))
                 self.assertEqual(guidance.control_stage, stage)
+
+    def test_downwind_establishes_at_the_capped_target_speed(self) -> None:
+        """Live 2026-10-08: 230.4-230.5 kt against a fixed 230-kt gate, never."""
+        plant, profile = learned_right_traffic(34_830.0, 2_906.0)
+        spacing = profile._downwind_spacing_m()
+        plant, profile = learned_right_traffic(
+            34_830.0, spacing, along_m=-(spacing + 400.0), heading_deg=180.0,
+        )
+        sample = replace(plant.telemetry(200), ias_mps=230.5 / MPS_TO_KNOTS)
+        self.assertTrue(profile._downwind_capture_ready(sample, runway_geometry(RUNWAY, sample)))
+
+    def test_extension_is_bounded(self) -> None:
+        plant, profile = learned_right_traffic(34_830.0, 2_906.0)
+        spacing = profile._downwind_spacing_m()
+        short = spacing - 600.0
+        for past_perch_nm, ready in ((1.0, False), (2.5, True)):
+            with self.subTest(past_perch_nm=past_perch_nm):
+                plant, profile = learned_right_traffic(
+                    34_830.0, short, along_m=-(short + past_perch_nm * NM_M), heading_deg=180.0,
+                )
+                sample = plant.telemetry(200)
+                self.assertEqual(
+                    profile._downwind_capture_ready(sample, runway_geometry(RUNWAY, sample)),
+                    ready,
+                )
 
     def test_live_heavy_right_traffic_pattern_reaches_final(self) -> None:
         plant, profile = learned_right_traffic(34_830.0, 2_906.0)

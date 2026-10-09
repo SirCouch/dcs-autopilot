@@ -975,6 +975,31 @@ class FlightSessionTests(unittest.TestCase):
         )
         command = self.receive_armed_packet()
         self.assertEqual(command.split("|")[4], "1")
+
+        # The recovery flies its own phases on export telemetry: relayed
+        # runway state going stale (live 2026-10-08, a 922-ms dcs.log read)
+        # no longer disarms it or blanks its commands.
+        stale_after = time.monotonic() + self.session.config.mission_timeout_s + 0.3
+        sequence, model_time = 3, 1.10
+        while time.monotonic() < stale_after:
+            self.telemetry_sender.sendto(
+                telemetry_packet(
+                    sequence,
+                    model_time,
+                    agl_m=1_500.0 * 0.3048,
+                    ias_mps=330.0 / MPS_TO_KNOTS,
+                    position=(-229991.5 + sequence * 8.5, 10.0 + 1_500.0 * 0.3048, -172500.0),
+                    heading_rad=0.0,
+                    track_rad=0.0,
+                ),
+                ("127.0.0.1", self.telemetry_port),
+            )
+            sequence, model_time = sequence + 1, model_time + 0.05
+            time.sleep(0.05)
+        status = self.session.status()
+        self.assertFalse(status["mission_state_fresh"])
+        self.assertTrue(status["armed"], status.get("last_disarm_reason"))
+        self.assertEqual(self.receive_armed_packet().split("|")[4], "1")
         self.session.disarm("no-.miz recovery integration complete")
 
     def test_upwind_takeover_starts_guarded_closed_break(self) -> None:

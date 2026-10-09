@@ -888,9 +888,11 @@ class FlightSession:
                 fresh = self._telemetry_fresh_locked(now)
                 if self._armed and not fresh:
                     self._latch_disarm_locked("telemetry became stale; re-arm is required")
-                if self._armed and (
-                    self._landing_profile is not None or self._recovery_profile is not None
-                ):
+                # The runway recovery flies its own phases on export telemetry;
+                # only the trainer-driven profile needs the relayed state live.
+                # Live 2026-10-08 a 922-ms dcs.log read aged it past the limit
+                # on a long downwind and disarmed a healthy recovery.
+                if self._armed and self._landing_profile is not None:
                     if not self._mission_fresh_locked(now):
                         self._latch_disarm_locked(
                             "runway mission state became stale; re-arm is required"
@@ -936,9 +938,7 @@ class FlightSession:
                     self._send_locked(AxisCommand(), telemetry, armed=False)
                     self._publish_overlay_locked(now)
                     continue
-                profile_requires_state = (
-                    self._landing_profile is not None or self._recovery_profile is not None
-                )
+                profile_requires_state = self._landing_profile is not None
                 strict_trainer_inactive = bool(
                     self._landing_profile is not None
                     and self._latest_mission is not None
@@ -963,7 +963,10 @@ class FlightSession:
                     if self._refueling_profile is not None:
                         command = self._refueling_profile.update(telemetry, now)
                     elif self._recovery_profile is not None:
-                        mission = self._require_fresh_mission_locked(now)
+                        # Never a stale packet: its on-ground flag could be old.
+                        mission = (
+                            self._latest_mission if self._mission_fresh_locked(now) else None
+                        )
                         command = self._recovery_profile.update(
                             telemetry,
                             mission,
@@ -1372,7 +1375,9 @@ class FlightSession:
             return self._arming_failure_locked(telemetry)
         if self._recovery_profile is not None and not self._recovery_profile.handed_off:
             return self._recovery_profile.envelope_failure(telemetry)
-        if not self._mission_fresh_locked(now) or self._latest_mission is None:
+        if self._landing_profile is not None and (
+            not self._mission_fresh_locked(now) or self._latest_mission is None
+        ):
             return "runway mission state is stale"
         if self._recovery_profile is not None:
             phase = self._recovery_profile.current_phase
