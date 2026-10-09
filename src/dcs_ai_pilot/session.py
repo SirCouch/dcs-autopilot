@@ -1402,7 +1402,12 @@ class FlightSession:
             "INITIAL": 75.0,
             "UPWIND": 75.0,
             "BREAK": 75.0,
-            "DOWNWIND": 45.0,
+            # The break roll-out commands up to its 45-degree cap after the
+            # phase turns DOWNWIND (bank below 30 for 0.4 s) and hands over to
+            # the downwind still carrying it. Live 2026-10-09 slot 1 was
+            # disarmed twice at 45.0-45.2 on a healthy pattern; as at FINAL,
+            # the guard sits 10 degrees beyond what the phase may command.
+            "DOWNWIND": BREAK_ROLLOUT_MAX_BANK_DEG + 10.0,
             "PERCH": 65.0,
             "FINAL_TURN": 65.0,
             # F16LT can award FINAL at a 0.6-degree centerline crossing while
@@ -1416,16 +1421,6 @@ class FlightSession:
         }.get(phase, 75.0)
         if going_around:
             bank_limit = 65.0
-        if (
-            phase == "DOWNWIND"
-            and self._profile_guidance is not None
-            and self._profile_guidance.control_stage == "BREAK_ROLLOUT"
-        ):
-            # The phase turns DOWNWIND once the break eases below 30 degrees,
-            # while the roll-out may still command its 45-degree cap toward
-            # the spacing. Live 2026-10-09 slot 1 held 45.2 there and was
-            # disarmed at the phase boundary, as FINAL once was (above).
-            bank_limit = BREAK_ROLLOUT_MAX_BANK_DEG + 10.0
         if telemetry.bank_rad is None or abs(math.degrees(telemetry.bank_rad)) > bank_limit:
             return f"bank angle exceeded the {bank_limit:.0f}-degree {phase} limit"
         minimum_ias = {

@@ -593,12 +593,10 @@ class FlightSessionTests(unittest.TestCase):
             "55-degree DOWNWIND limit",
             session._envelope_failure_locked(sample(-56.0), 10.0) or "",
         )
-        # On the downwind proper the 45-degree guard stands.
+        # The second live disarm: the hand-over sample itself, stage DOWNWIND
+        # still carrying the roll-out's 45 degrees.
         session._profile_guidance = replace(session._profile_guidance, control_stage="DOWNWIND")
-        self.assertIn(
-            "45-degree DOWNWIND limit",
-            session._envelope_failure_locked(sample(-45.2), 10.0) or "",
-        )
+        self.assertIsNone(session._envelope_failure_locked(sample(-45.0), 10.0))
 
     def test_final_turn_uses_human_calibrated_sink_envelope_only_in_turn(self) -> None:
         runway = Runway(
