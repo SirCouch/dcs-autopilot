@@ -557,6 +557,49 @@ class FlightSessionTests(unittest.TestCase):
         self.assertEqual(session._profile_guidance.control_stage, "GO_AROUND")
         self.assertIsNone(session._envelope_failure_locked(unstable, 10.0))
 
+    def test_break_rollout_keeps_its_bank_at_the_downwind_phase_boundary(self) -> None:
+        """Live 2026-10-09 slot 1: DOWNWIND phase, BREAK_ROLLOUT stage, 45.2 degrees."""
+
+        runway = Runway(
+            airbase="Al Dhafra AFB", designator="13", heading_deg=0.0, width_m=60.0,
+            length_m=3_475.8, threshold_x_m=0.0, threshold_y_m=10.0, threshold_z_m=0.0,
+        )
+        session = FlightSession()
+        session._landing_profile = LandingProfileExecutor(runway, traffic_side="left")
+        session._latest_mission = MissionState(
+            sequence=2, received_at=10.0, active=True,
+            fields={"phase": "DOWNWIND", "version": "0.3.0"},
+        )
+        session._latest_mission_received_at = 10.0
+
+        def sample(bank_deg: float) -> Telemetry:
+            speed_mps = 214.0 / MPS_TO_KNOTS
+            return Telemetry(
+                sequence=1, model_time=96.5, aircraft="F-16C_50",
+                position_m=Vec3(1_441.0, 10.0 + 1_290.0 * 0.3048, -2_819.0),
+                velocity_mps=Vec3(-speed_mps, 0.0, 0.0),
+                angular_velocity_rps=Vec3(0.0, 0.0, 0.0),
+                heading_rad=math.radians(186.7), pitch_rad=math.radians(3.0),
+                bank_rad=math.radians(bank_deg), ias_mps=speed_mps, tas_mps=speed_mps,
+                vertical_speed_mps=0.0, aoa_rad=math.radians(9.0), agl_m=1_290.0 * 0.3048,
+            )
+
+        session._profile_guidance = replace(
+            session._landing_profile.guidance(sample(-45.2), session._latest_mission),
+            control_stage="BREAK_ROLLOUT",
+        )
+        self.assertIsNone(session._envelope_failure_locked(sample(-45.2), 10.0))
+        self.assertIn(
+            "55-degree DOWNWIND limit",
+            session._envelope_failure_locked(sample(-56.0), 10.0) or "",
+        )
+        # On the downwind proper the 45-degree guard stands.
+        session._profile_guidance = replace(session._profile_guidance, control_stage="DOWNWIND")
+        self.assertIn(
+            "45-degree DOWNWIND limit",
+            session._envelope_failure_locked(sample(-45.2), 10.0) or "",
+        )
+
     def test_final_turn_uses_human_calibrated_sink_envelope_only_in_turn(self) -> None:
         runway = Runway(
             airbase="Al Dhafra AFB",

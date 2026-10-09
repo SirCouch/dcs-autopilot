@@ -25,7 +25,7 @@ from .f16lt import (
     CIRCUIT_EXIT_RANGE_NM,
     angle_diff,
 )
-from .landing import LandingGuidance, LandingProfileExecutor
+from .landing import BREAK_ROLLOUT_MAX_BANK_DEG, LandingGuidance, LandingProfileExecutor
 from .mission import (
     FEET_TO_METERS,
     NM_M,
@@ -1416,6 +1416,16 @@ class FlightSession:
         }.get(phase, 75.0)
         if going_around:
             bank_limit = 65.0
+        if (
+            phase == "DOWNWIND"
+            and self._profile_guidance is not None
+            and self._profile_guidance.control_stage == "BREAK_ROLLOUT"
+        ):
+            # The phase turns DOWNWIND once the break eases below 30 degrees,
+            # while the roll-out may still command its 45-degree cap toward
+            # the spacing. Live 2026-10-09 slot 1 held 45.2 there and was
+            # disarmed at the phase boundary, as FINAL once was (above).
+            bank_limit = BREAK_ROLLOUT_MAX_BANK_DEG + 10.0
         if telemetry.bank_rad is None or abs(math.degrees(telemetry.bank_rad)) > bank_limit:
             return f"bank angle exceeded the {bank_limit:.0f}-degree {phase} limit"
         minimum_ias = {
