@@ -10,7 +10,11 @@ build/
 *.egg-info/
 pilot.toml
 .env
+.lab/
 logs/
 traces/
 .miz_extract/
 *.csv
+.claude/
+CLAUDE.md
+Test_data/

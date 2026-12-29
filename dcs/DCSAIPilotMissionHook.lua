@@ -1,7 +1,13 @@
--- DCSAIPilotMissionHook v6
+-- DCSAIPilotMissionHook v9
 -- Relays F16LT state plus DCS-authoritative nearby runways without modifying a .miz.
 -- v6 adds threshold wind to each runway row and a paged directory of every
 -- runway on the map, so any airfield can be selected from anywhere.
+-- v7 disambiguates parallel-runway terrain cache keys by threshold coordinates
+-- and appends arrival and departure/missed-approach corridor terrain heights.
+-- v8 adds an on-ground universal airfield pavement, parking, and obstacle scan
+-- (DCS_AI_PILOT_AIRFIELD_SURFACE|) via land.getSurfaceType + Airbase:getParking.
+-- v9 adds a read-only closed-test 93rd IQT/MQT flag and target-unit relay
+-- (DCS_AI_PILOT_IQT|) active only when IQT mission groups are loaded.
 
 local PilotHook = {
     host = "127.0.0.1",
@@ -62,6 +68,14 @@ local Directory = DCSAIPilotRunwayDirectory
 local DIRECTORY_PERIOD_S = 300
 local DIRECTORY_PAGE_ROWS = 12
 
+DCSAIPilotAirfieldSurface = DCSAIPilotAirfieldSurface or {
+    emitted = {},
+}
+local SurfaceScan = DCSAIPilotAirfieldSurface
+local SURFACE_PERIOD_S = 30
+local SURFACE_CELL_M = 15
+local SURFACE_MAX_SPAN_M = 4500
+
 local function norm360(degrees)
     local value = degrees % 360
     return value < 0 and value + 360 or value
@@ -89,9 +103,12 @@ local function terrainHeight(north, east)
 end
 
 -- Highest terrain (m MSL) on each side of a landing direction, sampled where
--- an overhead pattern flies: 0.7 and 1.4 NM abeam, from 1.5 NM before the
--- threshold to 1 NM past the far end. Cached per direction for the mission,
--- because terrain never moves. A side is nil when any sample is unknown.
+-- an overhead pattern flies (0.7 and 1.4 NM abeam, from 1.5 NM before the
+-- threshold to 1 NM past the far end), plus extended arrival (-1.5..-6.0 NM)
+-- and departure/missed-approach (+1.0..+4.0 NM past far end) corridors
+-- (±0.5 NM lateral). Cached per physical runway direction (including quantized
+-- threshold coords so parallel runways sharing a designator never collide).
+-- Any corridor is nil when any sample in it is unknown.
 DCSAIPilotRunwayTerrain = DCSAIPilotRunwayTerrain or {}
 local TerrainCache = DCSAIPilotRunwayTerrain
 local PATTERN_NM = 1852
@@ -103,7 +120,9 @@ local function patternTerrain(runway)
         return {}
     end
     local key = tostring(runway.airbase) .. "|" .. tostring(runway.name) .. "|"
-        .. tostring(math.floor(heading * 10 + 0.5))
+        .. tostring(math.floor(heading * 10 + 0.5)) .. "|"
+        .. tostring(math.floor(threshold.x / 50 + 0.5)) .. "|"
+        .. tostring(math.floor(threshold.z / 50 + 0.5))
     if TerrainCache[key] then
         return TerrainCache[key]
     end
@@ -129,6 +148,35 @@ local function patternTerrain(runway)
         end
         if known then
             result[side.name] = highest
+        end
+    end
+    local corridors = {
+        {
+            name = "arrival",
+            alongs = { -1.5 * PATTERN_NM, -3.0 * PATTERN_NM, -4.5 * PATTERN_NM, -6.0 * PATTERN_NM },
+        },
+        {
+            name = "departure",
+            alongs = { length + 1.0 * PATTERN_NM, length + 2.5 * PATTERN_NM, length + 4.0 * PATTERN_NM },
+        },
+    }
+    for _, corridor in ipairs(corridors) do
+        local highest, known = -1e9, true
+        for _, along in ipairs(corridor.alongs) do
+            for _, lateral in ipairs({ -0.5 * PATTERN_NM, 0.0, 0.5 * PATTERN_NM }) do
+                local height = terrainHeight(
+                    threshold.x + forwardX * along + rightX * lateral,
+                    threshold.z + forwardZ * along + rightZ * lateral
+                )
+                if height == nil then
+                    known = false
+                elseif height > highest then
+                    highest = height
+                end
+            end
+        end
+        if known then
+            result[corridor.name] = highest
         end
     end
     TerrainCache[key] = result
@@ -302,23 +350,71 @@ local function runwaysForAirbase(airbase, preferredSource)
     return rows
 end
 
-local function playerPoint(wantedPlayerName)
-    if not coalition or type(coalition.getPlayers) ~= "function" or not coalition.side then
-        return nil
+local function unitPointAndAir(unit)
+    if not unit or type(unit.getPoint) ~= "function" then
+        return nil, nil
     end
-    for _, side in ipairs({ coalition.side.BLUE, coalition.side.RED, coalition.side.NEUTRAL }) do
-        local ok, units = pcall(coalition.getPlayers, side)
-        if ok and type(units) == "table" then
-            for _, unit in pairs(units) do
-                local okName, name = pcall(unit.getPlayerName, unit)
-                if okName and tostring(name or "") == tostring(wantedPlayerName or "") then
-                    local okPoint, point = pcall(unit.getPoint, unit)
-                    if okPoint then
-                        local okAir, inAir = pcall(unit.inAir, unit)
-                        if okAir and type(inAir) == "boolean" then
+    local okPoint, point = pcall(unit.getPoint, unit)
+    if not okPoint or type(point) ~= "table" or not point.x or not point.z then
+        return nil, nil
+    end
+    local okAir, inAir = pcall(unit.inAir, unit)
+    if okAir and type(inAir) == "boolean" then
+        return point, inAir
+    end
+    return point, nil
+end
+
+local function playerPoint(wantedPlayerName)
+    local soleUnit = nil
+    local playerCount = 0
+    if coalition and type(coalition.getPlayers) == "function" and coalition.side then
+        for _, side in ipairs({ coalition.side.BLUE, coalition.side.RED, coalition.side.NEUTRAL }) do
+            local ok, units = pcall(coalition.getPlayers, side)
+            if ok and type(units) == "table" then
+                for _, unit in pairs(units) do
+                    playerCount = playerCount + 1
+                    soleUnit = unit
+                    local okName, name = pcall(unit.getPlayerName, unit)
+                    if okName and tostring(name or "") == tostring(wantedPlayerName or "") then
+                        local point, inAir = unitPointAndAir(unit)
+                        if point then
                             return point, inAir
                         end
-                        return point
+                    end
+                end
+            end
+        end
+    end
+    if playerCount == 1 and soleUnit then
+        local point, inAir = unitPointAndAir(soleUnit)
+        if point then
+            return point, inAir
+        end
+    end
+    -- Single-player "Player" units can be omitted by coalition.getPlayers() on
+    -- some DCS builds (especially while parked on the ramp). Resolve from
+    -- env.mission just as the refueling hook does.
+    if env and type(env.mission) == "table" and Unit and type(Unit.getByName) == "function" then
+        for _, side in pairs(env.mission.coalition or {}) do
+            if type(side) == "table" then
+                for _, country in pairs(side.country or {}) do
+                    if type(country) == "table" then
+                        for _, group in pairs((country.plane or {}).group or {}) do
+                            if type(group) == "table" then
+                                for _, def in pairs(group.units or {}) do
+                                    if type(def) == "table" and def.skill == "Player" and def.name then
+                                        local okU, u = pcall(Unit.getByName, def.name)
+                                        if okU and u then
+                                            local point, inAir = unitPointAndAir(u)
+                                            if point then
+                                                return point, inAir
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -394,7 +490,7 @@ end
 
 -- Twelve geometry columns (unchanged since v5), then wind north/east in m/s,
 -- then the highest pattern-area terrain left and right of the landing
--- direction in m MSL.
+-- direction in m MSL (v6), then arrival and departure corridor terrain (v7).
 local function runwayRow(runway, wind, source)
     local terrain = patternTerrain(runway)
     return table.concat({
@@ -414,6 +510,8 @@ local function runwayRow(runway, wind, source)
         rowComponent(wind and wind.z),
         rowComponent(terrain.left),
         rowComponent(terrain.right),
+        rowComponent(terrain.arrival),
+        rowComponent(terrain.departure),
     }, ",")
 end
 
@@ -468,6 +566,182 @@ local function emitDirectory()
     end
 end
 
+local function jsonEscape(value)
+    local text = tostring(value or "")
+    text = string.gsub(text, "\\", "\\\\")
+    text = string.gsub(text, '"', '\\"')
+    text = string.gsub(text, "[%z\1-\31]", "")
+    return '"' .. text .. '"'
+end
+
+local function emitAirfieldSurface(point, inAir)
+    if not point or inAir ~= false then
+        return
+    end
+    if type(env) ~= "table" or type(env.info) ~= "function" then
+        return
+    end
+    if not land or type(land.getSurfaceType) ~= "function" then
+        return
+    end
+    local bases, source = allAirbases()
+    local bestBase, bestName, bestRunways, bestDist = nil, nil, nil, 6000.0
+    for _, airbase in pairs(bases) do
+        local okName, name = pcall(airbase.getName, airbase)
+        if okName and name then
+            local rows = runwaysForAirbase(airbase, source)
+            for _, runway in ipairs(rows) do
+                if runway.threshold and runway.threshold.x and runway.threshold.z then
+                    local d = distance2D(runway.threshold, point)
+                    if d < bestDist then
+                        bestDist = d
+                        bestBase = airbase
+                        bestName = tostring(name)
+                        bestRunways = rows
+                    end
+                end
+            end
+        end
+    end
+    if not bestBase or not bestName then
+        return
+    end
+    local now = timer and type(timer.getTime) == "function" and timer.getTime() or 0
+    local prev = SurfaceScan.emitted[bestName]
+    if prev and now - prev < SURFACE_PERIOD_S then
+        return
+    end
+    SurfaceScan.emitted[bestName] = now
+
+    local minX, maxX = point.x, point.x
+    local minZ, maxZ = point.z, point.z
+    for _, runway in ipairs(bestRunways or {}) do
+        if runway.threshold and runway.threshold.x and runway.threshold.z then
+            minX = math.min(minX, runway.threshold.x)
+            maxX = math.max(maxX, runway.threshold.x)
+            minZ = math.min(minZ, runway.threshold.z)
+            maxZ = math.max(maxZ, runway.threshold.z)
+        end
+    end
+    local pad = 200.0
+    minX = math.floor((minX - pad) / SURFACE_CELL_M) * SURFACE_CELL_M
+    maxX = math.ceil((maxX + pad) / SURFACE_CELL_M) * SURFACE_CELL_M
+    minZ = math.floor((minZ - pad) / SURFACE_CELL_M) * SURFACE_CELL_M
+    maxZ = math.ceil((maxZ + pad) / SURFACE_CELL_M) * SURFACE_CELL_M
+    if maxX - minX > SURFACE_MAX_SPAN_M then
+        local cx = (minX + maxX) * 0.5
+        minX = math.floor((cx - SURFACE_MAX_SPAN_M * 0.5) / SURFACE_CELL_M) * SURFACE_CELL_M
+        maxX = minX + SURFACE_MAX_SPAN_M
+    end
+    if maxZ - minZ > SURFACE_MAX_SPAN_M then
+        local cz = (minZ + maxZ) * 0.5
+        minZ = math.floor((cz - SURFACE_MAX_SPAN_M * 0.5) / SURFACE_CELL_M) * SURFACE_CELL_M
+        maxZ = minZ + SURFACE_MAX_SPAN_M
+    end
+    local rows = math.max(1, math.floor((maxX - minX) / SURFACE_CELL_M) + 1)
+    local cols = math.max(1, math.floor((maxZ - minZ) / SURFACE_CELL_M) + 1)
+    local runwayType = (land.SurfaceType and land.SurfaceType.RUNWAY) or 5
+    local rleParts = {}
+    local curVal, curCount = nil, 0
+    for r = 0, rows - 1 do
+        local x = minX + r * SURFACE_CELL_M
+        for c = 0, cols - 1 do
+            local z = minZ + c * SURFACE_CELL_M
+            local ok, st = pcall(land.getSurfaceType, { x = x, y = z })
+            local bit = (ok and st == runwayType) and 1 or 0
+            if curVal == nil then
+                curVal, curCount = bit, 1
+            elseif bit == curVal then
+                curCount = curCount + 1
+            else
+                rleParts[#rleParts + 1] = tostring(curVal) .. ":" .. tostring(curCount)
+                curVal, curCount = bit, 1
+            end
+        end
+    end
+    if curVal ~= nil then
+        rleParts[#rleParts + 1] = tostring(curVal) .. ":" .. tostring(curCount)
+    end
+
+    local parkingParts = {}
+    local getParking = bestBase.getParking or (Airbase and Airbase.getParking)
+    if type(getParking) == "function" then
+        local okP, spots = pcall(getParking, bestBase)
+        if okP and type(spots) == "table" then
+            for _, spot in pairs(spots) do
+                local p = spot and spot.vTerminalPos
+                if type(p) == "table" and type(p.x) == "number" and type(p.z) == "number" then
+                    parkingParts[#parkingParts + 1] = string.format(
+                        '{"id":%d,"type":%d,"x":%.1f,"z":%.1f}',
+                        tonumber(spot.Term_Index) or 0,
+                        tonumber(spot.Term_Type) or 0,
+                        p.x, p.z
+                    )
+                end
+            end
+        end
+    end
+
+    local obstacleParts = {}
+    if world and type(world.searchObjects) == "function" and Object and Object.Category then
+        local cx = (minX + maxX) * 0.5
+        local cz = (minZ + maxZ) * 0.5
+        local radius = math.sqrt((maxX - minX) ^ 2 + (maxZ - minZ) ^ 2) * 0.5
+        local sphere = {
+            id = world.VolumeType and world.VolumeType.SPHERE or 2,
+            params = { point = { x = cx, y = point.y or 0, z = cz }, radius = radius },
+        }
+        local function collect(obj)
+            if not obj or type(obj.getPoint) ~= "function" then return true end
+            local okPt, op = pcall(obj.getPoint, obj)
+            if not okPt or type(op) ~= "table" then return true end
+            if distance2D(op, point) < 12.0 then return true end -- skip ownship
+            if #obstacleParts < 200 then
+                obstacleParts[#obstacleParts + 1] = string.format(
+                    '{"x":%.1f,"z":%.1f,"r":14.0}', op.x, op.z
+                )
+            end
+            return true
+        end
+        pcall(world.searchObjects, { Object.Category.UNIT, Object.Category.STATIC }, sphere, collect)
+    end
+
+    local theatre = env.mission and env.mission.theatre or ""
+    local payload = table.concat({
+        '{"schema":"DCSAI_SURFACE/1"',
+        ',"airbase":', jsonEscape(bestName),
+        ',"theatre":', jsonEscape(theatre),
+        ',"emitted_t":', string.format("%.3f", now),
+        ',"origin_x_m":', string.format("%.1f", minX),
+        ',"origin_z_m":', string.format("%.1f", minZ),
+        ',"cell_m":', string.format("%.1f", SURFACE_CELL_M),
+        ',"rows":', tostring(rows),
+        ',"cols":', tostring(cols),
+        ',"rle":', jsonEscape(table.concat(rleParts, ",")),
+        ',"parking":[', table.concat(parkingParts, ","), ']',
+        ',"obstacles":[', table.concat(obstacleParts, ","), ']}',
+    })
+    -- DCS env.info() truncates single lines at 4095 bytes. Emit compact single
+    -- lines when short and 2800-byte numbered parts for large airbases.
+    local maxChunk = 2800
+    if #payload <= maxChunk then
+        pcall(env.info, "DCS_AI_PILOT_AIRFIELD_SURFACE|" .. payload, false)
+    else
+        SurfaceScan.generation = (SurfaceScan.generation or 0) + 1
+        local gen = SurfaceScan.generation
+        local total = math.ceil(#payload / maxChunk)
+        for part = 1, total do
+            local startIdx = (part - 1) * maxChunk + 1
+            local chunk = string.sub(payload, startIdx, startIdx + maxChunk - 1)
+            pcall(
+                env.info,
+                string.format("DCS_AI_PILOT_AIRFIELD_SURFACE_PART|%d|%d|%d|%s", gen, part, total, chunk),
+                false
+            )
+        end
+    end
+end
+
 DCSAIPilotExternalState = function(wantedPlayerName)
     local fields = { "F16LTM1" }
 
@@ -518,6 +792,7 @@ DCSAIPilotExternalState = function(wantedPlayerName)
     if ownshipInAir ~= nil then
         addBoolean("ownship_in_air", ownshipInAir)
     end
+    pcall(emitAirfieldSurface, point, ownshipInAir)
 
     if type(F16LT) ~= "table" or type(F16LT.Registry) ~= "table" then
         add("active", 0)
@@ -602,6 +877,185 @@ DCSAIPilotExternalState = function(wantedPlayerName)
     return table.concat(fields, "|")
 end
 
+DCSAIPilotIqtRelay = DCSAIPilotIqtRelay or {
+    emitted_t = -1e9,
+}
+local IqtRelay = DCSAIPilotIqtRelay
+local IQT_RELAY_PERIOD_S = 0.5
+local IQT_TARGET_GROUPS = {
+    "Objective-1", "Target2", "Target3", "Migs",
+    "LGB-Target1", "Target9", "Target10",
+}
+local IQT_FLAG_IDS = { 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 1000, 1001 }
+
+local function emitIqtState()
+    if type(env) ~= "table" or type(env.info) ~= "function" then
+        return
+    end
+    if type(Group) ~= "table" or type(Group.getByName) ~= "function" then
+        return
+    end
+    -- Detect 93rd IQT mission by presence of player group "IQT" or known target groups.
+    local okIqt, iqtGroup = pcall(Group.getByName, "IQT")
+    local okObj1, obj1Group = pcall(Group.getByName, "Objective-1")
+    if not ((okIqt and iqtGroup) or (okObj1 and obj1Group)) then
+        return
+    end
+    local now = timer and type(timer.getTime) == "function" and timer.getTime() or 0
+    if now >= IqtRelay.emitted_t and now - IqtRelay.emitted_t < IQT_RELAY_PERIOD_S then
+        return
+    end
+    IqtRelay.emitted_t = now
+
+    local flagParts = {}
+    if trigger and trigger.misc and type(trigger.misc.getUserFlag) == "function" then
+        for _, fid in ipairs(IQT_FLAG_IDS) do
+            local okF, val = pcall(trigger.misc.getUserFlag, fid)
+            local num = (okF and tonumber(val)) or 0
+            flagParts[#flagParts + 1] = string.format('"%d":%d', fid, math.floor(num))
+        end
+    end
+
+    local ownUnitName = ""
+    local ownUnit = nil
+    if coalition and type(coalition.getPlayers) == "function" and coalition.side then
+        local okP, players = pcall(coalition.getPlayers, coalition.side.BLUE)
+        if okP and type(players) == "table" then
+            for _, u in pairs(players) do
+                local okN, uname = pcall(u.getName, u)
+                if okN and uname then
+                    ownUnitName = tostring(uname)
+                    ownUnit = u
+                    break
+                end
+            end
+        end
+    end
+
+    local threatParts = {}
+    if ownUnit and world and type(world.searchObjects) == "function"
+        and Object and Object.Category and Object.Category.WEAPON
+        and world.VolumeType and world.VolumeType.SPHERE
+    then
+        local okOwnPt, ownPt = pcall(ownUnit.getPoint, ownUnit)
+        if okOwnPt and type(ownPt) == "table" and ownPt.x and ownPt.y and ownPt.z then
+            local sphere = {
+                id = world.VolumeType.SPHERE,
+                params = { point = ownPt, radius = 22000 },
+            }
+            pcall(world.searchObjects, Object.Category.WEAPON, sphere, function(wpn)
+                if #threatParts >= 6 or not wpn then
+                    return true
+                end
+                local okCoal, coal = pcall(wpn.getCoalition, wpn)
+                if not okCoal or (coalition and coalition.side and coal == coalition.side.BLUE) then
+                    return true
+                end
+                local okDesc, desc = pcall(wpn.getDesc, wpn)
+                if not okDesc or type(desc) ~= "table" then
+                    return true
+                end
+                local isMissile = (Weapon and Weapon.Category and desc.category == Weapon.Category.MISSILE)
+                    or desc.category == 1
+                if not isMissile then
+                    return true
+                end
+                local okPt, pt = pcall(wpn.getPoint, wpn)
+                local okVel, vel = pcall(wpn.getVelocity, wpn)
+                if not (okPt and okVel and type(pt) == "table" and type(vel) == "table") then
+                    return true
+                end
+                local dx = ownPt.x - pt.x
+                local dy = ownPt.y - pt.y
+                local dz = ownPt.z - pt.z
+                local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                local spd = math.sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z)
+                if dist < 10 or spd < 80 then
+                    return true
+                end
+                local closing = (vel.x * dx + vel.y * dy + vel.z * dz) / dist
+                if closing < 80 or (closing / spd) < 0.65 then
+                    return true
+                end
+                local g = tonumber(desc.guidance) or 0
+                local guidance = "rf"
+                if g == 2 or (Weapon and Weapon.GuidanceType and g == Weapon.GuidanceType.IR) then
+                    guidance = "ir"
+                end
+                if (guidance == "ir" and dist > 7500) or (guidance == "rf" and dist > 18000) then
+                    return true
+                end
+                local okT, wtype = pcall(wpn.getTypeName, wpn)
+                threatParts[#threatParts + 1] = string.format(
+                    '{"guidance":%s,"dist_m":%.0f,"closing_mps":%.0f,"name":%s}',
+                    jsonEscape(guidance),
+                    dist,
+                    closing,
+                    jsonEscape(okT and wtype or "")
+                )
+                return true
+            end)
+        end
+    end
+
+    local targetParts = {}
+    for _, gname in ipairs(IQT_TARGET_GROUPS) do
+        local okG, grp = pcall(Group.getByName, gname)
+        if okG and grp and type(grp.getUnits) == "function" then
+            local okU, units = pcall(grp.getUnits, grp)
+            if okU and type(units) == "table" then
+                local emittedForGroup = 0
+                local maxForGroup = (gname == "Migs" or gname == "LGB-Target1") and 2 or 1
+                -- For Target3 (SA-2 site), prioritize the SNR_75V Fan Song radar first.
+                local ordered = {}
+                for _, unit in pairs(units) do
+                    local okT, ut = pcall(unit.getTypeName, unit)
+                    if okT and ut == "SNR_75V" then
+                        table.insert(ordered, 1, unit)
+                    else
+                        ordered[#ordered + 1] = unit
+                    end
+                end
+                for _, unit in ipairs(ordered) do
+                    if emittedForGroup >= maxForGroup then break end
+                    local okEx, exists = pcall(unit.isExist, unit)
+                    if okEx and exists then
+                        local okPt, pt = pcall(unit.getPoint, unit)
+                        local okVel, vel = pcall(unit.getVelocity, unit)
+                        local okLife, life = pcall(unit.getLife, unit)
+                        local okName, uname = pcall(unit.getName, unit)
+                        local okType, utype = pcall(unit.getTypeName, unit)
+                        if okPt and type(pt) == "table" and pt.x and pt.y and pt.z then
+                            local vx = (okVel and type(vel) == "table" and vel.x) or 0
+                            local vy = (okVel and type(vel) == "table" and vel.y) or 0
+                            local vz = (okVel and type(vel) == "table" and vel.z) or 0
+                            local lifeVal = (okLife and tonumber(life)) or 0
+                            targetParts[#targetParts + 1] = string.format(
+                                '{"group":%s,"name":%s,"type":%s,"x":%.1f,"y":%.1f,"z":%.1f,"vx":%.1f,"vy":%.1f,"vz":%.1f,"life":%.1f}',
+                                jsonEscape(gname),
+                                jsonEscape(okName and uname or ""),
+                                jsonEscape(okType and utype or ""),
+                                pt.x, pt.y, pt.z, vx, vy, vz, lifeVal
+                            )
+                            emittedForGroup = emittedForGroup + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local line = table.concat({
+        'DCS_AI_PILOT_IQT|{"schema":"DCSAI_IQT/1","model_time":',
+        string.format("%.3f", now),
+        ',"ownship_unit":', jsonEscape(ownUnitName),
+        ',"flags":{', table.concat(flagParts, ","), '}',
+        ',"targets":[', table.concat(targetParts, ","), ']',
+        ',"threats":[', table.concat(threatParts, ","), ']}',
+    })
+    pcall(env.info, line, false)
+end
+
 DCSAIPilotExternalRelay = function(wantedPlayerName)
     local packet = DCSAIPilotExternalState(wantedPlayerName)
     if type(packet) ~= "string" or type(env) ~= "table"
@@ -614,6 +1068,7 @@ DCSAIPilotExternalRelay = function(wantedPlayerName)
     end
     local ok = pcall(env.info, "DCS_AI_PILOT_STATE|" .. packet, false)
     pcall(emitDirectory)
+    pcall(emitIqtState)
     return ok
 end
 return "DCS_AI_PILOT_BRIDGE_READY"

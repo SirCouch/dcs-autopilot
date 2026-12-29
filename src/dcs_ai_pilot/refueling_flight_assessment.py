@@ -177,7 +177,7 @@ def assess_flight(capture_lines: list[str], session_rows: list[dict], *, tanker_
     ack_times = [_time(row) for row in acknowledgements]
     errors, samples = [], []
     identity = previous = None
-    native = True
+    native_hook = True
     missing_ack = 0
     for line in capture_lines:
         if RELAY_MARKER not in line:
@@ -204,9 +204,12 @@ def assess_flight(capture_lines: list[str], session_rows: list[dict], *, tanker_
                 missing_ack += 1
             raw = json.loads(packet)
             version = raw.get("hook_version")
-            native = native and (isinstance(version, int) and not isinstance(version, bool)
-                                 and version >= 5 and raw.get("radio_observer_available") is True
-                                 and obs.source == "DCS_refueling_hook")
+            native_hook = native_hook and (
+                isinstance(version, int)
+                and not isinstance(version, bool)
+                and version >= 5
+                and obs.source == "DCS_refueling_hook"
+            )
             state = relative_state(frame.ownship, obs.tanker)
             p, v = state.position_m, state.velocity_mps
             samples.append({"time": obs.model_time, "position": p, "speed": norm(v),
@@ -215,6 +218,7 @@ def assess_flight(capture_lines: list[str], session_rows: list[dict], *, tanker_
                             "fuel": obs.fuel_fraction, "contact": obs.contact,
                             "door_open": obs.door_open, "ready": obs.ready_precontact,
                             "clearance": obs.clearance, "clearance_time": obs.clearance_time,
+                            "radio_observer_available": raw.get("radio_observer_available") is True,
                             "heading": math.atan2(obs.tanker.forward.z, obs.tanker.forward.x)})
         except (ValueError, TypeError, KeyError) as exc:
             errors.append(str(exc))
@@ -298,9 +302,25 @@ def assess_flight(capture_lines: list[str], session_rows: list[dict], *, tanker_
                     # the acknowledgement window; it must not trail it by more.
                     and -_ACK_NEAR-_EPS <= terminal_time-samples[-1]["time"]
                     <= _OBS_GAP+_EPS)
+    # On a fresh generation-1 DCS launch, RadioCommandDialogsPanel is loaded
+    # lazily on the first radio interaction (before Ready Precontact). Require
+    # the native hook v5+ on every frame and radio_observer_available on every
+    # frame from Ready Precontact (or any non-unknown clearance) onward.
+    radio_frames = [
+        s for s in samples
+        if (ready is not None and s["time"] >= ready["time"] - _EPS)
+        or s["ready"]
+        or s["clearance"] != "unknown"
+    ]
+    native = bool(
+        samples
+        and native_hook
+        and radio_frames
+        and all(s["radio_observer_available"] for s in radio_frames)
+    )
     checks = {
         "valid_independent_capture": bool(samples) and not errors,
-        "native_bound_radio_evidence": bool(samples) and native,
+        "native_bound_radio_evidence": native,
         "continuous_acknowledged_control": bool(acknowledgements) and not authority_errors
             and missing_ack == 0,
         "continuous_observations": bool(samples) and all(

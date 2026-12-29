@@ -127,7 +127,9 @@ assert(commandSocket, "command UDP socket was not bound")
 LuaExportAfterNextFrame()
 assert(#telemetryPackets == 1, "expected one telemetry packet")
 assert(string.find(telemetryPackets[1], '"source":"DCSAIPilot"', 1, true))
-assert(string.find(telemetryPackets[1], '"version":3', 1, true))
+assert(string.find(telemetryPackets[1], '"version":4', 1, true))
+assert(string.find(telemetryPackets[1], '"engine":{', 1, true), telemetryPackets[1])
+assert(string.find(telemetryPackets[1], '"cockpit":', 1, true), telemetryPackets[1])
 assert(string.find(telemetryPackets[1], '"fuel_kg":{"internal":2500.5,"external":1100}', 1, true), telemetryPackets[1])
 assert(string.find(telemetryPackets[1], '"wind_mps":{"x":-3,"y":0,"z":4}', 1, true))
 assert(string.find(telemetryPackets[1], '"pressure_mmhg":760', 1, true))
@@ -487,4 +489,112 @@ timing = timingRecords[#timingRecords]
 assert(string.find(timing, '"frame_work_s":0.000000', 1, true),
     "mission exit counted the preceding pause as native frame work: " .. timing)
 
-print("PASS DCS AI Pilot Export.lua mock, expiry, reset, actuator-fault and timing regressions")
+-- DCSAI/4 guarded non-combat cockpit action allowlist & ground-envelope tests.
+local v4Actions = {}
+local priorGetDevice = GetDevice
+local priorAgl = LoGetAltitudeAboveGroundLevel
+local priorVel = LoGetVectorVelocity
+GetDevice = function(id)
+    if id == 0 then
+        return {
+            get_argument_value = function(_self, argId)
+                if argId == 510 then return 1.0 end
+                if argId == 114 then return 1.0 end
+                if argId == 93 then return 0.72 end
+                return 0.0
+            end,
+        }
+    end
+    return {
+        performClickableAction = function(_self, cmd, val)
+            v4Actions[#v4Actions + 1] = {dev = id, cmd = cmd, val = val}
+        end,
+    }
+end
+LoGetAltitudeAboveGroundLevel = function() return 2.0 end
+LoGetVectorVelocity = function() return {x = 0, y = 0, z = 0} end
+modelTime = 50.0
+LuaExportStart()
+-- (1) Allowlisted ground startup switch (MAIN PWR: dev 3, cmd 3001, val 1.0) executes once.
+commandSocket.received[#commandSocket.received + 1] =
+    "DCSAI/4|a401|1|50.200000|1|0|0|0|0|1|1|3|3001|1.0"
+LuaExportBeforeNextFrame()
+LuaExportBeforeNextFrame() -- same sequence deduplicates; must not double-click
+assert(#v4Actions == 1 and v4Actions[1].dev == 3 and v4Actions[1].cmd == 3001,
+    "allowlisted startup cockpit click failed or duplicated")
+assert(DCSAIPilotExport.cockpitActionApplied == true, "cockpitActionApplied not set")
+-- (2) Weapon / Master Arm click (MMC dev 19, MasterArmSw=3002) is strictly rejected.
+commandSocket.received[#commandSocket.received + 1] =
+    "DCSAI/4|a401|2|50.200000|1|0|0|0|0|1|1|19|3002|1.0"
+LuaExportBeforeNextFrame()
+assert(#v4Actions == 1, "Master Arm switch was not blocked by allowlist")
+assert(DCSAIPilotExport.faultReason == "disallowed cockpit action",
+    "unexpected fault reason: " .. tostring(DCSAIPilotExport.faultReason))
+-- (3) CMDS (dev 32) and HOTAS weapon release (dev 16, cmd 3022) strictly rejected.
+commandSocket.received[#commandSocket.received + 1] =
+    "DCSAI/4|a402|1|50.200000|1|0|0|0|0|1|1|32|3001|1.0"
+LuaExportBeforeNextFrame()
+assert(#v4Actions == 1 and DCSAIPilotExport.faultReason == "disallowed cockpit action")
+commandSocket.received[#commandSocket.received + 1] =
+    "DCSAI/4|a403|1|50.200000|1|0|0|0|0|1|1|16|3022|1.0"
+LuaExportBeforeNextFrame()
+assert(#v4Actions == 1 and DCSAIPilotExport.faultReason == "disallowed cockpit action")
+-- (4) Ground-only switch rejected when airborne (agl > 15 m).
+LoGetAltitudeAboveGroundLevel = function() return 500.0 end
+LoGetVectorVelocity = function() return {x = 150, y = 0, z = 0} end
+commandSocket.received[#commandSocket.received + 1] =
+    "DCSAI/4|a404|1|50.200000|1|0|0|0|0|0|0|3|3001|1.0"
+LuaExportBeforeNextFrame()
+assert(#v4Actions == 1 and DCSAIPilotExport.faultReason == "ground cockpit action requested outside ground envelope",
+    "ground-only switch allowed airborne: " .. tostring(DCSAIPilotExport.faultReason))
+-- (5) Airborne-permitted non-combat action (AIR REFUEL switch dev 4, cmd 3008) succeeds.
+commandSocket.received[#commandSocket.received + 1] =
+    "DCSAI/4|a405|1|50.200000|1|0|0|0|0|0|0|4|3008|1.0"
+LuaExportBeforeNextFrame()
+assert(#v4Actions == 2 and v4Actions[2].dev == 4 and v4Actions[2].cmd == 3008)
+-- (6) v4 telemetry reports cockpit indicators cleanly.
+modelTime = 50.1
+LuaExportAfterNextFrame()
+local lastV4 = telemetryPackets[#telemetryPackets]
+assert(string.find(lastV4, '"main_pwr":1', 1, true), lastV4)
+assert(string.find(lastV4, '"nws_engaged":1', 1, true), lastV4)
+assert(string.find(lastV4, '"oil_pct":72', 1, true), lastV4)
+-- (7) DCSAI/5 closed-test IQT/MQT combat bridge is rejected by default.
+DCSAIPilotExport.iqtCombatEnabled = false
+local v5Base = #v4Actions
+commandSocket.received[#commandSocket.received + 1] =
+    "DCSAI/5|a501|1|50.250000|1|0|0|0|0|0|0|19|3002|1.0"
+LuaExportBeforeNextFrame()
+assert(#v4Actions == v5Base and DCSAIPilotExport.faultReason == "IQT combat cockpit bridge is not enabled",
+    "DCSAI/5 must be rejected without explicit opt-in: " .. tostring(DCSAIPilotExport.faultReason))
+-- (8) With opt-in enabled, DCSAI/5 allows F-16 combat switches, while DCSAI/4 STILL blocks them.
+DCSAIPilotExport.iqtCombatEnabled = true
+commandSocket.received[#commandSocket.received + 1] =
+    "DCSAI/4|a502|1|50.250000|1|0|0|0|0|0|0|19|3002|1.0"
+LuaExportBeforeNextFrame()
+assert(#v4Actions == v5Base and DCSAIPilotExport.faultReason == "disallowed cockpit action",
+    "DCSAI/4 must still reject combat switches even with IQT opt-in")
+commandSocket.received[#commandSocket.received + 1] =
+    "DCSAI/5|a503|1|50.250000|1|0|0|0|0|0|0|19|3002|1.0"
+LuaExportBeforeNextFrame()
+assert(#v4Actions == v5Base + 1 and v4Actions[#v4Actions].dev == 19 and v4Actions[#v4Actions].cmd == 3002)
+-- (9) Disarming an active DCSAI/5 session automatically releases HOTAS buttons and safes Master Arm & Laser.
+commandSocket.received[#commandSocket.received + 1] =
+    "DCSAI/5|a503|2|50.250000|0|0|0|0|0|0|0|0|0|0.0"
+LuaExportBeforeNextFrame()
+local safedMasterArm, safedLaser, releasedWpnRel = false, false, false
+for i = v5Base + 2, #v4Actions do
+    local a = v4Actions[i]
+    if a.dev == 19 and a.cmd == 3002 and a.val == 0.0 then safedMasterArm = true end
+    if a.dev == 22 and a.cmd == 3004 and a.val == 0.0 then safedLaser = true end
+    if a.dev == 16 and a.cmd == 3022 and a.val == 0.0 then releasedWpnRel = true end
+end
+assert(safedMasterArm and safedLaser and releasedWpnRel, "DCSAI/5 disarm did not safe Master Arm / Laser / WPN REL")
+DCSAIPilotExport.iqtCombatEnabled = false
+
+LuaExportStop()
+GetDevice = priorGetDevice
+LoGetAltitudeAboveGroundLevel = priorAgl
+LoGetVectorVelocity = priorVel
+
+print("PASS DCS AI Pilot Export.lua mock, expiry, reset, actuator-fault, timing, and IQT DCSAI/5 regressions")

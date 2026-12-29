@@ -11,7 +11,9 @@ from .config import MAX_COMMAND_TTL_S
 from .models import (
     REFUELING_RELEASE_OUTCOMES,
     AxisCommand,
+    CockpitState,
     ControlAck,
+    EngineState,
     StoreItem,
     Telemetry,
     Vec3,
@@ -19,10 +21,12 @@ from .models import (
 
 SOURCE = "DCSAIPilot"
 VERSION = 2
+COCKPIT_COMMAND_VERSION = 4
 # v3 adds fuel, wind at the jet, static pressure, sideslip, mechanism state
-# and (once a second) the loaded stores. Command datagrams stay DCSAI/2.
-TELEMETRY_VERSION = 3
-SUPPORTED_TELEMETRY_VERSIONS = {1, VERSION, TELEMETRY_VERSION}
+# and (once a second) the loaded stores. v4 adds engine RPM/FTIT/oil and
+# non-combat F-16C cockpit indicator arguments.
+TELEMETRY_VERSION = 4
+SUPPORTED_TELEMETRY_VERSIONS = {1, VERSION, 3, TELEMETRY_VERSION}
 
 
 class PacketError(ValueError):
@@ -143,7 +147,44 @@ def _control_ack(value: Any) -> ControlAck | None:
         refueling_disconnect_applied=_optional_bool(
             value.get("refueling_disconnect_applied"), "control_ack.refueling_disconnect_applied"
         ),
+        cockpit_action_applied=_optional_bool(
+            value.get("cockpit_action_applied"), "control_ack.cockpit_action_applied"
+        ),
         refueling_release=release,
+    )
+
+
+def _engine_state(value: Any) -> EngineState | None:
+    if value is None:
+        return None
+    mapping = _optional_mapping(value, "engine")
+    return EngineState(
+        rpm_pct=_optional_number(mapping.get("rpm_pct"), "engine.rpm_pct"),
+        ftit_c=_optional_number(mapping.get("ftit_c"), "engine.ftit_c"),
+        oil_pct=_optional_number(mapping.get("oil_pct"), "engine.oil_pct"),
+    )
+
+
+def _cockpit_state(value: Any) -> CockpitState | None:
+    if value is None:
+        return None
+    mapping = _optional_mapping(value, "cockpit")
+    return CockpitState(
+        main_pwr=_optional_number(mapping.get("main_pwr"), "cockpit.main_pwr"),
+        jfs_run=_optional_number(mapping.get("jfs_run"), "cockpit.jfs_run"),
+        canopy_pos=_optional_number(mapping.get("canopy_pos"), "cockpit.canopy_pos"),
+        canopy_warn=_optional_number(mapping.get("canopy_warn"), "cockpit.canopy_warn"),
+        canopy_lock=_optional_number(mapping.get("canopy_lock"), "cockpit.canopy_lock"),
+        nws_engaged=_optional_number(mapping.get("nws_engaged"), "cockpit.nws_engaged"),
+        parking_brake=_optional_number(mapping.get("parking_brake"), "cockpit.parking_brake"),
+        ins_mode=_optional_number(mapping.get("ins_mode"), "cockpit.ins_mode"),
+        ejection_armed=_optional_number(mapping.get("ejection_armed"), "cockpit.ejection_armed"),
+        engine_warn=_optional_number(mapping.get("engine_warn"), "cockpit.engine_warn"),
+        hyd_oil_warn=_optional_number(mapping.get("hyd_oil_warn"), "cockpit.hyd_oil_warn"),
+        flcs_fault=_optional_number(mapping.get("flcs_fault"), "cockpit.flcs_fault"),
+        throttle_pos=_optional_number(mapping.get("throttle_pos"), "cockpit.throttle_pos"),
+        air_refuel_door=_optional_number(mapping.get("air_refuel_door"), "cockpit.air_refuel_door"),
+        rdy_lamp=_optional_number(mapping.get("rdy_lamp"), "cockpit.rdy_lamp"),
     )
 
 
@@ -225,6 +266,8 @@ def parse_telemetry(datagram: bytes) -> Telemetry:
         speedbrakes=_optional_number(mech.get("speedbrakes"), "mech.speedbrakes"),
         wheelbrakes=_optional_number(mech.get("wheelbrakes"), "mech.wheelbrakes"),
         stores=_stores(payload.get("payload")),
+        engine=_engine_state(payload.get("engine")),
+        cockpit=_cockpit_state(payload.get("cockpit")),
     )
 
 
@@ -250,6 +293,15 @@ def encode_command(
         raise ValueError(f"command expiry must be within {MAX_COMMAND_TTL_S} seconds")
     bounded = command.bounded()
     gear_code = -1 if bounded.gear_down is None else int(bounded.gear_down)
+    if bounded.cockpit_action is not None:
+        action = bounded.cockpit_action
+        return (
+            f"DCSAI/{COCKPIT_COMMAND_VERSION}|{session_id}|{sequence}|"
+            f"{expires_model_time:.6f}|{1 if armed else 0}|{bounded.pitch:.6f}|"
+            f"{bounded.roll:.6f}|{bounded.rudder:.6f}|{bounded.throttle:.6f}|"
+            f"{gear_code}|{1 if bounded.wheel_brake else 0}|"
+            f"{action.device}|{action.command}|{action.value:.4f}"
+        ).encode("ascii")
     return (
         f"DCSAI/{VERSION}|{session_id}|{sequence}|{expires_model_time:.6f}|"
         f"{1 if armed else 0}|{bounded.pitch:.6f}|{bounded.roll:.6f}|"

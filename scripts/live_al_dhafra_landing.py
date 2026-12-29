@@ -154,12 +154,17 @@ def run(
             status = session.status()
             mission = status.get("mission") or {}
             catalog = mission.get("nearby_runway_catalog") or {}
+            directory = (status.get("navigation") or {}).get("airfield_directory") or {}
             if (
                 status["telemetry_fresh"]
                 and status["telemetry_controllable"]
                 and status["aircraft"] == "F-16C_50"
                 and status["mission_state_fresh"]
-                and (mission.get("runway") is not None or catalog.get("count", 0) > 0)
+                and (
+                    mission.get("runway") is not None
+                    or catalog.get("count", 0) > 0
+                    or directory.get("runway_direction_count", 0) > 0
+                )
                 and status["simulation_timing"]["compatible_with_control"]
             ):
                 break
@@ -181,7 +186,7 @@ def run(
         emit("ARM_REQUESTED", arm_result)
         attempt_started = True
         ack_deadline = time.monotonic() + 1.5
-        deadline = time.monotonic() + (5 if break_only else 12) * 60
+        deadline = time.monotonic() + (5 if break_only else 16) * 60
         acknowledged = False
         next_log_at = 0.0
         while time.monotonic() < deadline:

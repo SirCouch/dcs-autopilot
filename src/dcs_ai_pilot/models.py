@@ -62,9 +62,71 @@ class ControlAck:
     wheel_brake: bool = False
     fault: str | None = None
     refueling_disconnect_applied: bool = False
+    cockpit_action_applied: bool = False
     # Outcome of the bridge's breakaway release after refueling authority ended:
     # "disconnected", "not_in_contact", "door_closed", "failed" or "unavailable".
     refueling_release: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EngineState:
+    """Engine telemetry reported by Export v4."""
+
+    rpm_pct: float | None = None
+    ftit_c: float | None = None
+    oil_pct: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CockpitState:
+    """Non-combat F-16C cockpit indicator arguments reported by Export v4."""
+
+    main_pwr: float | None = None
+    jfs_run: float | None = None
+    canopy_pos: float | None = None
+    canopy_warn: float | None = None
+    canopy_lock: float | None = None
+    nws_engaged: float | None = None
+    parking_brake: float | None = None
+    ins_mode: float | None = None
+    ejection_armed: float | None = None
+    engine_warn: float | None = None
+    hyd_oil_warn: float | None = None
+    flcs_fault: float | None = None
+    throttle_pos: float | None = None
+    air_refuel_door: float | None = None
+    rdy_lamp: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CockpitAction:
+    """One allowlisted non-combat F-16C cockpit clickable action (DCSAI/4)."""
+
+    device: int
+    command: int
+    value: float = 0.0
+
+    def bounded(self) -> CockpitAction:
+        if (
+            isinstance(self.device, bool)
+            or not isinstance(self.device, int)
+            or self.device < 1
+            or isinstance(self.command, bool)
+            or not isinstance(self.command, int)
+            or self.command < 3000
+        ):
+            raise ValueError("cockpit action requires positive device and command >= 3000")
+        if (
+            isinstance(self.value, bool)
+            or not isinstance(self.value, (int, float))
+            or not math.isfinite(self.value)
+        ):
+            raise ValueError("cockpit action value must be finite")
+        return CockpitAction(
+            device=self.device,
+            command=self.command,
+            value=clamp(float(self.value), -1.0, 1.0),
+        )
 
 
 REFUELING_RELEASE_OUTCOMES = frozenset(
@@ -127,6 +189,8 @@ class Telemetry:
     speedbrakes: float | None = None
     wheelbrakes: float | None = None
     stores: tuple[StoreItem, ...] | None = None
+    engine: EngineState | None = None
+    cockpit: CockpitState | None = None
 
     @property
     def fuel_kg(self) -> float | None:
@@ -288,6 +352,7 @@ class AxisCommand:
     throttle: float = 0.0
     gear_down: bool | None = None
     wheel_brake: bool = False
+    cockpit_action: CockpitAction | None = None
 
     def bounded(self) -> AxisCommand:
         values = (self.pitch, self.roll, self.rudder, self.throttle)
@@ -300,4 +365,5 @@ class AxisCommand:
             throttle=clamp(self.throttle, 0.0, 1.0),
             gear_down=self.gear_down,
             wheel_brake=bool(self.wheel_brake),
+            cockpit_action=None if self.cockpit_action is None else self.cockpit_action.bounded(),
         )

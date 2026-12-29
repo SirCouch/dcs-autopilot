@@ -1710,9 +1710,8 @@ class LandingProfileTests(unittest.TestCase):
                 if geometry.lineup_deg is not None and abs(geometry.lineup_deg) <= 45.0:
                     phase = "FINAL_TURN"
                     final_turn_entry_altitude_ft = sample.agl_m / 0.3048
-            elif phase == "FINAL":
-                if sample.agl_m / 0.3048 <= 150.0:
-                    phase = "SHORT_FINAL"
+            elif phase == "FINAL" and sample.agl_m / 0.3048 <= 150.0:
+                phase = "SHORT_FINAL"
 
             command = profile.update(
                 sample,
@@ -1852,6 +1851,46 @@ class LandingProfileTests(unittest.TestCase):
 
         self.assertGreaterEqual(min(commands), 0.0)
         self.assertGreater(commands[-1], 0.25)
+
+    def test_high_perch_extends_downwind_until_within_turn_entry_tolerance(self) -> None:
+        """A zoomed light jet in PERCH descends on extended downwind before turning."""
+
+        profile = LandingProfileExecutor(RUNWAY, traffic_side="left")
+        profile.guidance(
+            telemetry(
+                along_m=-0.5 * NM_M,
+                lateral_m=-1.2 * NM_M,
+                heading_deg=180.0,
+                ias_kts=204.0,
+                agl_ft=1_500.0,
+                bank_deg=0.0,
+            ),
+            mission("DOWNWIND", landing_weight=24_400),
+        )
+        high_perch = profile.guidance(
+            telemetry(
+                along_m=-1.3 * NM_M,
+                lateral_m=-1.2 * NM_M,
+                heading_deg=180.0,
+                ias_kts=200.0,
+                agl_ft=1_570.0,
+                bank_deg=0.0,
+            ),
+            mission("PERCH", landing_weight=24_400),
+        )
+        self.assertEqual(high_perch.control_stage, "DOWNWIND_CAPTURE")
+        ready_perch = profile.guidance(
+            telemetry(
+                along_m=-1.5 * NM_M,
+                lateral_m=-1.2 * NM_M,
+                heading_deg=180.0,
+                ias_kts=200.0,
+                agl_ft=1_380.0,
+                bank_deg=0.0,
+            ),
+            mission("PERCH", landing_weight=24_400),
+        )
+        self.assertEqual(ready_perch.control_stage, "FINAL_TURN")
 
     def test_eighth_live_pass_preloads_lift_and_unloads_before_sink_trip(self) -> None:
         """Reproduce the 3,912-fpm eighth-pass transient before the session gate."""
@@ -2783,6 +2822,30 @@ class FinalTurnRolloutFloorTests(unittest.TestCase):
 
     def test_steep_bank_keeps_the_zero_floor(self) -> None:
         self.assertGreaterEqual(self.rollout_command(-40.0).pitch, 0.0)
+
+    def test_rollout_unloads_aft_turn_pull_before_ballooning(self) -> None:
+        runway = replace(RUNWAY, airbase="Kutaisi", designator="07",
+                         width_m=60.0, length_m=2_419.0)
+        profile = LandingProfileExecutor(runway, traffic_side="left")
+        profile.guidance(
+            telemetry(along_m=-1_500.0, lateral_m=-2_400.0, heading_deg=180.0,
+                      ias_kts=205.0, agl_ft=1_350.0, bank_deg=0.0,
+                      vertical_speed_fpm=-300.0),
+            mission("DOWNWIND"),
+        )
+        # Seed aft turn pull from a banked final turn, then roll wings level
+        # while still descending gently (-600 fpm) on schedule.
+        profile._final_turn_pitch_command = 0.40
+        cmd = profile.update(
+            telemetry(along_m=-2_800.0, lateral_m=-50.0, heading_deg=10.0,
+                      ias_kts=182.0, agl_ft=510.0, pitch_deg=6.0, bank_deg=-10.0,
+                      aoa_deg=10.5, vertical_speed_fpm=-600.0),
+            mission("FINAL_TURN"),
+            dt=0.1,
+        )
+        # Unload should exceed the old 0.20/s (0.02 per 0.1 s) throttle so wings-level
+        # excess lift does not balloon into UPWIND.
+        self.assertLess(cmd.pitch, 0.34)
 
 
 if __name__ == "__main__":

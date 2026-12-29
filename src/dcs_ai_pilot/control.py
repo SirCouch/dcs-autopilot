@@ -116,12 +116,15 @@ class FlightController:
         directive = self.safety.validate_directive(directive)
         dt = clamp(dt, 0.01, 0.25)
 
-        assert telemetry.heading_rad is not None
-        assert telemetry.bank_rad is not None
-        assert telemetry.pitch_rad is not None
-        assert telemetry.position_m is not None
-        assert telemetry.ias_mps is not None
-        assert telemetry.vertical_speed_mps is not None
+        if (
+            telemetry.heading_rad is None
+            or telemetry.bank_rad is None
+            or telemetry.pitch_rad is None
+            or telemetry.position_m is None
+            or telemetry.ias_mps is None
+            or telemetry.vertical_speed_mps is None
+        ):
+            raise ValueError("complete occupied-aircraft telemetry is required")
 
         if self._previous_pitch_rad is not None:
             pitch_rate = wrap_radians(telemetry.pitch_rad - self._previous_pitch_rad) / dt

@@ -7,6 +7,7 @@ neither a level nor a weighted level is an event probability.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -81,15 +82,17 @@ def _section(value: Any) -> dict[str, Any]:
 
 def _result(
     status: str, flags: list[str], reasons: list[str], policy: MatrixPolicy,
-    *, rules_status: str | None = None, levels: dict[str, float | None] | None = None,
+    *, rules_status: str | None = None, levels: Mapping[str, float | None] | None = None,
+    review_required: bool = False,
 ) -> dict[str, Any]:
     return {"status": status, "flags": sorted(set(flags)), "reasons": list(dict.fromkeys(reasons)),
             "rules_status": status if rules_status is None else rules_status,
             "policy_version": policy.policy_version, "experimental": policy.experimental,
-            "levels": {} if levels is None else levels}
+            "review_required": review_required,
+            "levels": {} if levels is None else dict(levels)}
 
 
-def _status(levels: dict[str, float | None], policy: MatrixPolicy) -> tuple[str, list[str]]:
+def _status(levels: Mapping[str, float | None], policy: MatrixPolicy) -> tuple[str, list[str]]:
     severe = [dimension for dimension, level in levels.items()
               if level is not None and level >= policy.warning_score]
     moderate = [dimension for dimension, level in levels.items()
@@ -114,20 +117,23 @@ def _fact_levels(
         level = 0
         if dimension == "alignment":
             limits = _section(evidence.get("limits"))
-            for margin_key, limit_key in (
-                ("lateral_margin_widths", "lateral_limit_widths"),
-                ("heading_margin_deg", "heading_limit_deg"),
-                ("bank_margin_deg", "bank_limit_deg"),
+            for margin_key, fallback_key, limit_key in (
+                ("active_lateral_margin_widths", "lateral_margin_widths", "lateral_limit_widths"),
+                ("active_heading_margin_deg", "heading_margin_deg", "heading_limit_deg"),
+                ("bank_margin_deg", "bank_margin_deg", "bank_limit_deg"),
             ):
-                margin, limit = _number(evidence.get(margin_key)), _number(limits.get(limit_key))
+                margin = _number(evidence.get(margin_key))
+                if margin is None:
+                    margin = _number(evidence.get(fallback_key))
+                limit = _number(limits.get(limit_key))
                 if margin is None or limit is None:
                     continue
                 if margin < 0:
                     level = max(level, 2)
-                    reasons.append(f"alignment.{margin_key}_outside_limit")
+                    reasons.append(f"alignment.{fallback_key}_outside_limit")
                 elif margin <= limit * (1 - policy.alignment_near_limit_fraction):
                     level = max(level, 1)
-                    reasons.append(f"alignment.{margin_key}_near_limit")
+                    reasons.append(f"alignment.{fallback_key}_near_limit")
         elif dimension == "energy":
             error = _number(evidence.get("error_kts"))
             upper_margin = _number(evidence.get("upper_margin_kts"))
@@ -193,9 +199,12 @@ def _diagnostic_score(answer: Any) -> tuple[float, float] | None:
     if (score is None or not 0 <= score <= 2 or confidence is None
             or not 0 <= confidence <= 1 or set(probabilities) != {"0", "1", "2"}):
         return None
-    values = [_number(probabilities[key]) for key in ("0", "1", "2")]
-    if any(value is None or not 0 <= value <= 1 for value in values):
-        return None
+    raw_values = [_number(probabilities[key]) for key in ("0", "1", "2")]
+    values: list[float] = []
+    for value in raw_values:
+        if value is None or not 0 <= value <= 1:
+            return None
+        values.append(value)
     # Score is an ordinal weighted mean, not an integer category or event odds:
     # https://docs.typesafe.ai/primitives/score
     # The official contract rounds distributions and their weighted mean.
@@ -227,14 +236,19 @@ def compose_decision(
             policy, rules_status=rules["status"], levels=rules["levels"],
         )
     scores = _section(diagnostics.get("scores"))
-    parsed = {dimension: _diagnostic_score(scores.get(dimension)) for dimension in DIMENSIONS}
-    if set(scores) != set(DIMENSIONS) or any(value is None for value in parsed.values()):
+    parsed_raw = {dimension: _diagnostic_score(scores.get(dimension)) for dimension in DIMENSIONS}
+    if set(scores) != set(DIMENSIONS) or any(value is None for value in parsed_raw.values()):
         return _result(
             "UNAVAILABLE", rules["flags"], rules["reasons"] + ["invalid_or_partial_diagnostics"],
             policy, rules_status=rules["status"], levels=rules["levels"],
         )
-    levels = {dimension: max(rules["levels"][dimension], parsed[dimension][0])
-              for dimension in DIMENSIONS}
+    parsed: dict[str, tuple[float, float]] = {
+        dimension: value for dimension, value in parsed_raw.items() if value is not None
+    }
+    levels: dict[str, float | None] = {
+        dimension: max(rules["levels"][dimension], parsed[dimension][0])
+        for dimension in DIMENSIONS
+    }
     status, flags = _status(levels, policy)
     reasons = list(rules["reasons"])
     uncertain = []
@@ -249,7 +263,14 @@ def compose_decision(
         evidence = _section(facts.get(dimension))
         if any(_section(value).get("trend") == "oscillating" for value in evidence.values()):
             uncertain.append(f"{dimension}.oscillating_evidence")
+    review_required = bool(uncertain)
     if uncertain:
-        status = "REVIEW"
         reasons.extend(uncertain)
-    return _result(status, flags, reasons, policy, rules_status=rules["status"], levels=levels)
+        # Never let an unvalidated model downgrade an active deterministic rule
+        # warning into REVIEW; preserve the WARN_* status and flag review_required.
+        if not rules["status"].startswith("WARN_"):
+            status = "REVIEW"
+    return _result(
+        status, flags, reasons, policy, rules_status=rules["status"],
+        levels=levels, review_required=review_required,
+    )

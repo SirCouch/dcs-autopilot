@@ -133,9 +133,14 @@ class TypeSafeContractTests(unittest.TestCase):
     def test_model_aliases_and_missing_keys_are_rejected(self) -> None:
         with self.assertRaises(AdvisorError):
             TypeSafeAdvisor(api_key="")
-        for model in ("jev-latest", "jev-preview", "arbitrary"):
+        for model in ("jev-latest", "jev-preview", "jev-invalid", "jev-1.13", "arbitrary"):
             with self.subTest(model=model), self.assertRaises(AdvisorError):
                 TypeSafeAdvisor(api_key="test-secret", model=model)
+
+    def test_diagnostic_advisor_uses_composition_rather_than_lsp_breaking_subclass(self) -> None:
+        from dcs_ai_pilot.diagnostic_advisor import DiagnosticAdvisor
+
+        self.assertFalse(issubclass(DiagnosticAdvisor, TypeSafeAdvisor))
 
 
 class ReplayTests(unittest.TestCase):

@@ -11,8 +11,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .installer import EXPORTER_SOURCE
+from .logging_config import configure_logging
 from .models import FlightDirective
-from .planner import OpenAIPlanner, PlannerError
+from .planner import DEFAULT_MODEL, OpenAIPlanner, PlannerError
 from .practice import PracticeClient, PracticeError
 from .refueling_setup import SetupError
 from .runtime import PilotRuntime, RuntimeConfig
@@ -43,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--arm", action="store_true", help="actually send live axis commands")
     run.add_argument("--confirmation", help="exact arming phrase, required with --arm")
     run.add_argument("--planner", choices=("hold", "openai"), default="hold")
-    run.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "gpt-5.6-luna"))
+    run.add_argument("--model", default=os.environ.get("OPENAI_MODEL", DEFAULT_MODEL))
     run.add_argument(
         "--objective",
         default="Maintain stable flight near the current directive.",
@@ -54,6 +55,41 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--command-port", type=int, default=34391)
 
     subparsers.add_parser("land", help="open the F-16 airport landing control panel")
+
+    mission_cmd = subparsers.add_parser(
+        "mission",
+        help="universal gate-to-gate mission: start -> taxi -> takeoff -> nav -> refuel -> land",
+    )
+    mission_cmd.add_argument("--departure", default="", help="departure airbase (default: nearest)")
+    mission_cmd.add_argument(
+        "--departure-runway", default="", help="departure runway (default: into wind)"
+    )
+    mission_cmd.add_argument(
+        "--tanker", default="", help="optional tanker unit_id for rendezvous & refueling"
+    )
+    mission_cmd.add_argument(
+        "--destination", default="", help="destination airbase (default: departure)"
+    )
+    mission_cmd.add_argument(
+        "--destination-runway", default="", help="destination runway (default: into wind)"
+    )
+    mission_cmd.add_argument("--traffic-side", choices=("auto", "left", "right"), default="auto")
+    mission_cmd.add_argument("--cruise-altitude-ft", type=float, default=18_000.0)
+    mission_cmd.add_argument("--cruise-airspeed-kts", type=float, default=340.0)
+    mission_cmd.add_argument("--fuel-target", type=float, default=0.95)
+    mission_cmd.add_argument("--skip-cold-start", action="store_true")
+    mission_cmd.add_argument("--skip-taxi", action="store_true")
+    mission_cmd.add_argument("--skip-takeoff", action="store_true")
+    mission_cmd.add_argument("--skip-landing", action="store_true")
+    mission_cmd.add_argument("--log", type=Path, default=None, help="optional dcs.log path")
+    mission_cmd.add_argument("--contact-calibration", type=Path, default=None)
+    mission_cmd.add_argument(
+        "--duration", type=float, default=3600.0, help="monitor timeout seconds"
+    )
+    mission_cmd.add_argument(
+        "--arm", action="store_true", help="arm live control (requires --confirmation)"
+    )
+    mission_cmd.add_argument("--confirmation", help="exact arming phrase, required with --arm")
 
     refuel = subparsers.add_parser("refuel", help="experimental F-16 refueling validation")
     refuel_actions = refuel.add_subparsers(dest="refuel_action", required=True)
@@ -116,6 +152,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="1..600 control seconds; shadow capture capped at 15")
     flight.add_argument("--tanker-rate-limit", type=float, default=.035,
                         help="experimental angular-rate limit, at most 0.040 rad/s")
+    flight.add_argument("--tanker-roll-rate-limit", type=float, default=None,
+                        help="optional separate tanker roll-rate limit, at most 0.070 rad/s")
     flight.add_argument("--wait-ready", type=float, default=0)
     flight.add_argument("--contact-calibration", type=Path,
                         help="accepted calibrate-contact JSON; default is the synthetic station")
@@ -353,6 +391,7 @@ def _typesafe(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_logging()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
@@ -376,6 +415,7 @@ def main(argv: list[str] | None = None) -> int:
                     duration_s=args.duration, wait_ready_s=args.wait_ready,
                     confirmation=args.confirmation if args.arm else None,
                     max_tanker_angular_rate_rps=args.tanker_rate_limit,
+                    max_tanker_roll_rate_rps=args.tanker_roll_rate_limit,
                     contact_calibration=args.contact_calibration,
                     target_fuel_gain=args.fuel_gain, target_fuel_fraction=args.fuel_target,
                     throttle_trim=args.throttle_trim,
@@ -498,6 +538,144 @@ def main(argv: list[str] | None = None) -> int:
                              indent=2))
             print(f"Report: {args.output.resolve()}")
             return 0 if report["failed"] == 0 else 1
+        if args.command == "mission":
+            import time as _time
+
+            from .mission_director import FullFlightPlan
+            from .refueling_calibration import load_contact_calibration
+
+            contact_m = None
+            if args.contact_calibration is not None:
+                contact_m, _ = load_contact_calibration(
+                    args.contact_calibration, tanker_id=args.tanker or None
+                )
+            plan = FullFlightPlan(
+                departure_airbase=args.departure,
+                departure_runway=args.departure_runway,
+                tanker_id=args.tanker,
+                destination_airbase=args.destination,
+                destination_runway=args.destination_runway,
+                traffic_side=args.traffic_side,
+                cruise_altitude_ft=args.cruise_altitude_ft,
+                cruise_airspeed_kts=args.cruise_airspeed_kts,
+                target_fuel_fraction=args.fuel_target,
+                skip_cold_start=args.skip_cold_start,
+                skip_taxi=args.skip_taxi,
+                skip_takeoff=args.skip_takeoff,
+                skip_landing=args.skip_landing,
+                contact_m=contact_m,
+            )
+            session = FlightSession(config=RuntimeConfig(mission_log_fallback=True))
+            session.start()
+            try:
+                if not session.wait_for_fresh_telemetry(timeout_s=20.0):
+                    raise FlightSessionError("no fresh DCS telemetry received within 20 s")
+                log_str = "" if args.log is None else str(args.log)
+                # Wait briefly for 1x simulation-rate measurement and live Mission Hook v8
+                # runway directory (plus airfield surface scan when starting on the ground).
+                from .tanker_directory import newest_dcs_log
+                from .taxi import latest_airfield_surface
+
+                ready_deadline = _time.monotonic() + 25.0
+                resolved_log = Path(log_str) if log_str else newest_dcs_log()
+                while _time.monotonic() < ready_deadline:
+                    st0 = session.status()
+                    sim_ok = (not args.arm) or bool(
+                        (st0.get("simulation_timing") or {}).get("compatible_with_control")
+                    )
+                    with session._lock:
+                        has_dir = bool(session._directory_entries()) or (
+                            session._latest_mission is not None
+                            and bool(session._latest_mission.nearby_runways())
+                        )
+                        tel0 = session._latest
+                    on_ground = (
+                        tel0 is not None
+                        and tel0.agl_m is not None
+                        and tel0.agl_m <= 15.0
+                    )
+                    surf_ok = (
+                        (not on_ground)
+                        or args.skip_taxi
+                        or resolved_log is None
+                        or latest_airfield_surface(resolved_log, airbase=args.departure) is not None
+                    )
+                    if st0.get("telemetry_fresh") and has_dir and sim_ok and surf_ok:
+                        break
+                    _time.sleep(0.25)
+                if args.arm:
+                    status = session.fly_universal_mission(
+                        args.confirmation or "", plan, log_path=log_str
+                    )
+                else:
+                    status = session.prepare_universal_mission(plan, log_path=log_str)
+                print(json.dumps(status.get("universal_mission"), indent=2), flush=True)
+                if not args.arm:
+                    return 0
+                t_arm = _time.monotonic()
+                deadline = t_arm + max(10.0, args.duration)
+                last_phase = None
+                last_trace = 0.0
+                while _time.monotonic() < deadline:
+                    st = session.status()
+                    um = st.get("universal_mission") or {}
+                    if um.get("phase") != last_phase:
+                        last_phase = um.get("phase")
+                        print(
+                            json.dumps(
+                                {
+                                    "t_s": round(_time.monotonic() - t_arm, 1),
+                                    "phase": last_phase,
+                                    "reason": um.get("reason"),
+                                    "departure": um.get("departure_runway"),
+                                    "tanker": um.get("tanker_id"),
+                                    "destination": um.get("destination_runway"),
+                                }
+                            ),
+                            flush=True,
+                        )
+                    now_m = _time.monotonic()
+                    if now_m - last_trace >= 5.0:
+                        last_trace = now_m
+                        tel_d = st.get("telemetry") or {}
+                        detail = um.get("phase_detail") or {}
+                        sub = (
+                            detail.get("stage")
+                            or detail.get("control_stage")
+                            or detail.get("waypoint_name")
+                            or ""
+                        )
+                        extra = ""
+                        ga_reason = (detail.get("pattern_guidance") or {}).get("go_around_reason")
+                        if ga_reason:
+                            extra = f" ga={ga_reason!r}"
+                        print(
+                            f"[{now_m - t_arm:6.1f}s] {um.get('phase')}/{sub} "
+                            f"IAS={tel_d.get('airspeed_kts')}kt "
+                            f"ALT={tel_d.get('altitude_ft_msl')}ft "
+                            f"HDG={tel_d.get('heading_deg')} "
+                            f"dist_m={detail.get('tanker_distance_m') or detail.get('distance_nm')}"
+                            f"{extra}",
+                            flush=True,
+                        )
+                    if not st["armed"]:
+                        print(
+                            json.dumps(
+                                {
+                                    "t_s": round(_time.monotonic() - t_arm, 1),
+                                    "disarmed": st["last_disarm_reason"],
+                                    "error": st.get("last_error"),
+                                    "mission": um,
+                                },
+                                indent=2,
+                            ),
+                            flush=True,
+                        )
+                        return 0 if um.get("complete") else 2
+                    _time.sleep(0.5)
+                raise FlightSessionError("universal mission monitor timed out")
+            finally:
+                session.stop()
         if args.command == "land":
             from .landing_panel import main as landing_panel_main
 

@@ -1,5 +1,10 @@
-#!/usr/bin/.env python3
-"""Build the pilot's compact theatre map from installed, read-only DCS assets."""
+#!/usr/bin/env python3
+"""Build the pilot's compact theatre map from installed, read-only DCS assets.
+
+Note: This offline map-generation tool depends on parent-repository terrain
+decoders plus optional packages (`numpy`, `pyproj`) that are intentionally
+excluded from the core dependency-free flight controller package.
+"""
 
 # Repository-local decoder imports follow the explicit sys.path bootstrap below.
 # ruff: noqa: E402
@@ -11,14 +16,20 @@ import base64
 import hashlib
 import json
 import math
+import os
 import re
 import statistics
 import sys
 import zlib
 from pathlib import Path
 
-import numpy as np
-from pyproj import CRS, Transformer
+try:
+    import numpy as np
+    from pyproj import CRS, Transformer
+except ImportError as exc:
+    raise SystemExit(
+        "build_theater_map.py requires optional offline terrain dependencies: numpy and pyproj"
+    ) from exc
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EXTERNAL_F10_ROOT = PROJECT_ROOT / "external_f10"
@@ -38,7 +49,9 @@ from gen_splatmap_8class import (
 
 FORMAT_NAME = "dcs-ai-pilot-theater-map-v1"
 GRID_FORMAT = "dcs-splatmap-8class-grid-v1"
-DEFAULT_TERRAIN_ROOT = Path(r"E:\DCS World Open Beta\Mods\terrains\PersianGulf")
+DEFAULT_TERRAIN_ROOT = (
+    Path(os.environ["DCS_TERRAIN_ROOT"]) if os.environ.get("DCS_TERRAIN_ROOT") else None
+)
 DEFAULT_OUTPUT = (
     PROJECT_ROOT
     / "dcs-ai-pilot"
@@ -390,6 +403,10 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if args.terrain_root is None:
+        raise SystemExit(
+            "Supply terrain_root on the command line or set DCS_TERRAIN_ROOT in the environment"
+        )
     terrain_root = args.terrain_root.expanduser().resolve()
     if args.terrain_cell_m < 256.0:
         raise SystemExit("--terrain-cell-m must be at least 256 m for the runtime package")

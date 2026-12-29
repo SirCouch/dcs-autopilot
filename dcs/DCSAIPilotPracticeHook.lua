@@ -1,5 +1,6 @@
--- DCSAIPilotPracticeHook v3
+-- DCSAIPilotPracticeHook v4
 -- Offline mission lifecycle only. No axes, arbitrary Lua, mission paths, or re-arming.
+-- v4 adds offline-only F-16C client slot switching (e.g. IQT-1 -> IQT-2).
 
 local Hook = {}
 local PREFIX = "DCSAIPRACTICE/2"
@@ -18,6 +19,10 @@ local resumeDeadline = nil
 local spawnRequested = false
 local selectionRequested = false
 local warmupUntil = nil
+local slotSwitchTarget = nil
+local slotSwitchStage = nil
+local slotSwitchDeadline = nil
+local slotDismissFrames = 0
 
 package.path = package.path .. ";.\\LuaSocket\\?.lua;"
 package.cpath = package.cpath .. ";.\\LuaSocket\\?.dll;"
@@ -82,12 +87,29 @@ local function dismissFlightDialogs()
     -- Use the same hide actions as the native OK/Fly buttons. Calling Back
     -- would clear the selected slot; selecting/spawning alone leaves the
     -- modal dialogs covering the cockpit and intercepting normal input.
-    for _, name in ipairs({ "ChoiceOfRoleDialog", "BriefingDialog" }) do
+    local dismissed = {}
+    for _, name in ipairs({ "ChoiceOfCoalitionDialog", "ChoiceOfRoleDialog", "BriefingDialog" }) do
         local dialog = package.loaded[name]
         if type(dialog) == "table" and call(dialog.getVisible) == true then
             local ok = type(dialog.hide) == "function" and pcall(dialog.hide)
+            dismissed[#dismissed + 1] = name .. ":" .. tostring(ok)
             if not ok or call(dialog.getVisible) ~= false then return false end
         end
+    end
+    local mpRole = package.loaded["MultiplayerSelectRole"]
+    if type(mpRole) == "table" then
+        if type(mpRole.hideInSelectRoleMode) == "function" then pcall(mpRole.hideInSelectRoleMode) end
+        if type(mpRole.hideAllDialogs) == "function" then pcall(mpRole.hideAllDialogs) end
+        if type(mpRole.hide) == "function" then pcall(mpRole.hide) end
+        dismissed[#dismissed + 1] = "MultiplayerSelectRole"
+    end
+    local legacyRole = package.loaded["mul_select_role"]
+    if type(legacyRole) == "table" and type(legacyRole.show) == "function" then
+        pcall(legacyRole.show, false)
+        dismissed[#dismissed + 1] = "mul_select_role"
+    end
+    if #dismissed > 0 and log and type(log.write) == "function" then
+        pcall(log.write, "DCS AI Pilot Practice Hook", log.INFO, "dismissed dialogs: " .. table.concat(dismissed, ","))
     end
     return true
 end
@@ -221,6 +243,42 @@ local function finishResume()
     end
 end
 
+local function finishSlotSwitch()
+    if not slotSwitchStage or not slotSwitchTarget then return end
+    if not offline() or loading or (slotSwitchDeadline and now() > slotSwitchDeadline) then
+        slotSwitchTarget, slotSwitchStage, slotSwitchDeadline, slotDismissFrames = nil, nil, nil, 0
+        return
+    end
+    dismissFlightDialogs()
+    if slotSwitchStage == "select" then
+        local okSel, selRes = pcall(DCS.setPlayerUnit, slotSwitchTarget)
+        if not okSel or selRes == false then
+            slotSwitchTarget, slotSwitchStage, slotSwitchDeadline, slotDismissFrames = nil, nil, nil, 0
+            return
+        end
+        slotSwitchStage = "spawn"
+        return
+    elseif slotSwitchStage == "spawn" then
+        if playerUnit() ~= slotSwitchTarget then return end
+        dismissFlightDialogs()
+        local okSpawn, spawnRes = pcall(DCS.spawnPlayer)
+        if not okSpawn or spawnRes == false then
+            slotSwitchTarget, slotSwitchStage, slotSwitchDeadline, slotDismissFrames = nil, nil, nil, 0
+            return
+        end
+        slotSwitchStage = "dismiss"
+        slotDismissFrames = 0
+        return
+    elseif slotSwitchStage == "dismiss" then
+        if aircraftPresent() then
+            slotDismissFrames = slotDismissFrames + 1
+            if slotDismissFrames >= 15 then
+                slotSwitchTarget, slotSwitchStage, slotSwitchDeadline, slotDismissFrames = nil, nil, nil, 0
+            end
+        end
+    end
+end
+
 local function handle(packet, host, port)
     if host ~= "127.0.0.1" or #packet > 256 then return end
     local id, action, suffix = packet:match("^DCSAIPRACTICE/2|([0-9a-f]+)|([a-z]+)(.*)$")
@@ -246,7 +304,10 @@ local function handle(packet, host, port)
         reply(id, host, port, true, nil, challenge)
         return
     end
-    local token = suffix:match("^|([0-9a-f]+)$")
+    local token, extraArg = suffix:match("^|([0-9a-f]+)|([0-9a-zA-Z_%-]+)$")
+    if not token then
+        token = suffix:match("^|([0-9a-f]+)$")
+    end
     local ticket = token and tickets[token] or nil
     if token then tickets[token] = nil end -- consume before validation or any callback
     if not validToken(token) or not ticket or ticket.host ~= host or ticket.port ~= port
@@ -330,9 +391,27 @@ local function handle(packet, host, port)
         if action == "pause" and resetState == "resuming" then
             failReset("cockpit restoration cancelled by pause")
         elseif action == "resume" and resetState ~= "resuming" then
+            dismissFlightDialogs()
             pauseAfterLoad = false
             resetState, resetError = "idle", ""
         end
+        reply(id, host, port, true)
+    elseif action == "slot" then
+        if not extraArg or not validSlot(extraArg) then
+            reply(id, host, port, false, "requested F-16 client slot is unavailable")
+            return
+        end
+        if type(DCS.setPlayerUnit) ~= "function" or type(DCS.spawnPlayer) ~= "function" then
+            reply(id, host, port, false, "DCS single-player slot/spawn API unavailable")
+            return
+        end
+        dismissFlightDialogs()
+        restoreSlot = extraArg
+        slotSwitchTarget = extraArg
+        slotSwitchStage = "select"
+        slotSwitchDeadline = current + 10
+        slotDismissFrames = 0
+        finishSlotSwitch()
         reply(id, host, port, true)
     else
         reply(id, host, port, false, "unknown practice action")
@@ -345,6 +424,7 @@ function Hook.onSimulationFrame()
         pauseAfterLoad, resetDeadline = false, nil
     end
     finishResume()
+    finishSlotSwitch()
     -- A manual mission change must not inherit a pending pause or a reset ticket.
     if pauseAfterLoad and not loading and resetState == "ready" and mission() ~= resetMission then
         pauseAfterLoad, resetMission = false, nil

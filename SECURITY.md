@@ -7,8 +7,7 @@
 - Commands carry a random process session, monotonic sequence, and 0.25-second
   DCS-model-time expiry. Lua ignores malformed, stale, and out-of-order packets.
 - The model can set only bounded heading, altitude, and airspeed targets or
-  prepare the fixed 93rd landing profile. It has no raw-axis, targeting, or
-  weapon tool. Landing gear and wheel brakes are generated only by the local
+  prepare the fixed 93rd landing profile. It has no raw-axis tools. Landing gear and wheel brakes are generated only by the local
   profile state machine.
 - The installer changes only its marked `Export.lua` loader and recognized
   exporter/mission-hook files, backing up `Export.lua` first.

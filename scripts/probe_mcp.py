@@ -46,6 +46,10 @@ async def probe() -> None:
             "list_tankers",
             "prepare_tanker_rendezvous",
             "cancel_tanker_rendezvous",
+            "get_airfield_surface_status",
+            "prepare_universal_mission",
+            "fly_universal_mission",
+            "cancel_universal_mission",
             "arm_flight_control",
             "disarm_flight_control",
         }

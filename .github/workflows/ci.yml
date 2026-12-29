@@ -1,0 +1,39 @@
+name: CI Quality Gate
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync dependencies (core + dev)
+        run: uv sync --extra dev
+      - name: Ruff lint
+        run: uv run ruff check .
+      - name: Mypy static type check (core advisory, planner, policy, control)
+        run: >
+          uv run mypy
+          src/dcs_ai_pilot/planner.py
+          src/dcs_ai_pilot/runtime.py
+          src/dcs_ai_pilot/typesafe_advisor.py
+          src/dcs_ai_pilot/diagnostic_advisor.py
+          src/dcs_ai_pilot/advisory_matrix.py
+          src/dcs_ai_pilot/approach_facts.py
+          src/dcs_ai_pilot/landing_policy.py
+          src/dcs_ai_pilot/safety.py
+          src/dcs_ai_pilot/pid.py
+      - name: Fast unit tests (non-Lua)
+        env:
+          PYTHONPATH: .:src:tests
+        run: uv run pytest -q -k "not lua and not texlua"
+      - name: CLI smoke & MCP probe
+        env:
+          PYTHONPATH: src
+        run: |
+          uv run python -m dcs_ai_pilot demo
+          uv run python -m dcs_ai_pilot doctor
+          uv run python scripts/probe_mcp.py

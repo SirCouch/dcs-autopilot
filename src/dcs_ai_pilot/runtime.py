@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
 from .config import RuntimeConfig
 from .control import FlightController
 from .models import AxisCommand, FlightDirective, Telemetry
-from .planner import Planner, PlannerError
+from .planner import Planner, PlannerAuthError, PlannerCircuitOpenError, PlannerError
 from .safety import SafetyGate
 from .session import ARM_CONFIRMATION, FlightSession, FlightSessionError
 
 __all__ = ["PilotRuntime", "RuntimeConfig"]
+
+logger = logging.getLogger(__name__)
 
 
 class PilotRuntime:
@@ -28,11 +31,14 @@ class PilotRuntime:
         config: RuntimeConfig | None = None,
         controller: FlightController | None = None,
         safety: SafetyGate | None = None,
+        max_planner_failures: int = 3,
     ) -> None:
         if armed and confirmation != ARM_CONFIRMATION:
             raise FlightSessionError(
                 f"live control requires the exact confirmation phrase: {ARM_CONFIRMATION}"
             )
+        if isinstance(max_planner_failures, bool) or max_planner_failures < 1:
+            raise ValueError("max_planner_failures must be an integer >= 1")
         self.config = config or RuntimeConfig()
         self.safety = safety or SafetyGate()
         self.directive = self.safety.validate_directive(directive)
@@ -40,6 +46,8 @@ class PilotRuntime:
         self.confirmation = confirmation
         self.planner = planner
         self.controller = controller or FlightController(safety=self.safety)
+        self.max_planner_failures = max_planner_failures
+        self.planner_disabled = False
 
     def run(self) -> None:
         session = FlightSession(
@@ -53,11 +61,13 @@ class PilotRuntime:
         pending_arm = self.armed
         next_plan_at = 0.0
         next_status_at = 0.0
-        print(
-            f"DCS AI Pilot: telemetry {self.config.host}:{self.config.telemetry_port}, "
-            f"commands {self.config.host}:{self.config.command_port}"
+        planner_failures = 0
+        self.planner_disabled = False
+        logger.info(
+            "DCS AI Pilot starting: telemetry=%s:%d commands=%s:%d",
+            self.config.host, self.config.telemetry_port,
+            self.config.host, self.config.command_port,
         )
-        print("Press Ctrl+C to disarm and stop.")
         try:
             session.start()
             while True:
@@ -75,35 +85,56 @@ class PilotRuntime:
                     elif timing["estimated_rate_x"] is not None:
                         raise FlightSessionError("DCS must remain at the guarded 1x rate")
                 self.armed = status["armed"]
-                with session._lock:
-                    telemetry = session._latest
-                    command = session._last_command
+                telemetry, command = session.latest_snapshot()
 
                 if future is not None and future.done():
                     try:
                         directive = self.safety.validate_directive(future.result())
                         session.set_directive(directive)
                         self.directive = directive
-                        print(f"Planner directive: {directive.as_dict()}")
+                        planner_failures = 0
+                        logger.info("Planner directive applied: %s", directive.as_dict())
+                    except (PlannerAuthError, PlannerCircuitOpenError) as exc:
+                        self.planner_disabled = True
+                        logger.warning(
+                            "Planner circuit opened (%s); holding deterministic directive", exc,
+                        )
                     except (PlannerError, ValueError) as exc:
-                        print(f"Planner warning: {exc}; retaining previous directive")
+                        planner_failures += 1
+                        if planner_failures >= self.max_planner_failures:
+                            self.planner_disabled = True
+                            logger.warning(
+                                "Planner disabled after %d consecutive failures (%s); "
+                                "holding deterministic directive",
+                                planner_failures, exc,
+                            )
+                        else:
+                            logger.warning(
+                                "Planner warning (%d/%d): %s; retaining previous directive",
+                                planner_failures, self.max_planner_failures, exc,
+                            )
                     future = None
 
                 if telemetry is not None and telemetry.controllable and status["telemetry_fresh"]:
-                    if self.planner is not None and future is None and now >= next_plan_at:
+                    if (
+                        self.planner is not None
+                        and not self.planner_disabled
+                        and future is None
+                        and now >= next_plan_at
+                    ):
                         future = executor.submit(self.planner.plan, telemetry, self.directive)
                         next_plan_at = now + self.config.planner_interval_s
                     if now >= next_status_at:
-                        self._print_status(telemetry, command, "ARMED" if self.armed else "SHADOW")
+                        self._log_status(telemetry, command, "ARMED" if self.armed else "SHADOW")
                         if status["last_disarm_reason"]:
-                            print(status["last_disarm_reason"])
+                            logger.warning("Disarm reason: %s", status["last_disarm_reason"])
                         next_status_at = now + 1.0
                 elif now >= next_status_at:
-                    print("Waiting for fresh occupied-aircraft telemetry")
+                    logger.info("Waiting for fresh occupied-aircraft telemetry")
                     next_status_at = now + 1.0
                 time.sleep(0.05)
         except KeyboardInterrupt:
-            print("Stopping: sending disarm command.")
+            logger.info("Stopping: sending disarm command.")
         finally:
             self.armed = False
             try:
@@ -113,11 +144,19 @@ class PilotRuntime:
                     future.cancel()
                 executor.shutdown(wait=False, cancel_futures=True)
 
-    def _print_status(self, telemetry: Telemetry, command: AxisCommand, mode: str) -> None:
-        print(
-            f"{mode} {telemetry.aircraft}: "
-            f"HDG {telemetry.heading_deg or 0:05.1f}->{self.directive.heading_deg:05.1f}  "
-            f"ALT {telemetry.altitude_ft or 0:,.0f}->{self.directive.altitude_ft:,.0f} ft  "
-            f"IAS {telemetry.ias_kts or 0:.0f}->{self.directive.airspeed_kts:.0f} kt  "
-            f"axes P {command.pitch:+.2f} R {command.roll:+.2f} T {command.throttle:.2f}"
+    def _log_status(self, telemetry: Telemetry, command: AxisCommand, mode: str) -> None:
+        logger.info(
+            "%s %s: HDG %05.1f->%05.1f ALT %.0f->%.0f ft IAS %.0f->%.0f kt "
+            "axes P %+.2f R %+.2f T %.2f",
+            mode,
+            telemetry.aircraft,
+            telemetry.heading_deg or 0.0,
+            self.directive.heading_deg,
+            telemetry.altitude_ft or 0.0,
+            self.directive.altitude_ft,
+            telemetry.ias_kts or 0.0,
+            self.directive.airspeed_kts,
+            command.pitch,
+            command.roll,
+            command.throttle,
         )

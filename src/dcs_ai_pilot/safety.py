@@ -26,9 +26,11 @@ class SafetyGate:
         limits: TargetLimits | None = None,
         *,
         landing_mode: bool = False,
+        max_bank_guard_deg: float | None = None,
     ) -> None:
         self.limits = limits or TargetLimits()
         self.landing_mode = landing_mode
+        self.max_bank_guard_deg = max_bank_guard_deg
 
     def validate_directive(self, directive: FlightDirective) -> FlightDirective:
         result = directive.normalized()
@@ -52,7 +54,11 @@ class SafetyGate:
         pitch = telemetry.pitch_rad
         ias_kts = None if telemetry.ias_mps is None else telemetry.ias_mps * MPS_TO_KNOTS
 
-        maximum_bank = 75.0 if self.landing_mode else 55.0
+        maximum_bank = (
+            self.max_bank_guard_deg
+            if self.max_bank_guard_deg is not None
+            else (75.0 if self.landing_mode else 55.0)
+        )
         if bank is not None and abs(math.degrees(bank)) > maximum_bank:
             guarded = replace(
                 guarded,

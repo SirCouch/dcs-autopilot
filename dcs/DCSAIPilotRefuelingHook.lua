@@ -361,7 +361,7 @@ if not DCSAIPilotRefuelCapture then
             end
         end
         if not receiver then diagnostic("occupied receiver identity unresolved", modelTime); return end
-        if receiver:getTypeName() ~= "F-16C_50" or not receiver:inAir() then
+        if receiver:getTypeName() ~= "F-16C_50" then
             diagnostic("receiver is not an airborne F-16", modelTime); return
         end
         local receiverPoint = receiver:getPosition().p
@@ -384,6 +384,9 @@ if not DCSAIPilotRefuelCapture then
         end
         tankers = tankers or {}
         pcall(emitTankerDirectory, receiver, tankers, missionId, modelTime)
+        if not receiver:inAir() then
+            diagnostic("receiver is not an airborne F-16", modelTime); return
+        end
         local nearby = 0
         for _, tanker in ipairs(tankers) do
             -- Service provider list belongs to the receiver's coalition. Do not

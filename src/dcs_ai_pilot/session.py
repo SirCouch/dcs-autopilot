@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import gc
 import math
 import secrets
 import socket
 import time
-from collections import deque
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
@@ -38,62 +36,52 @@ from .mission import (
     parse_mission_state,
     runway_situation,
 )
+from .mission_director import FullFlightPlan, MissionDirector
 from .mission_log import BackgroundMissionLog, MissionLogSource
 from .models import MPS_TO_KNOTS, AxisCommand, FlightDirective, Telemetry, Vec3
 from .practice import ACTIONS as PRACTICE_ACTIONS
 from .practice import PracticeClient
 from .protocol import PacketError, encode_command, parse_telemetry
 from .recovery import RecoveryGuidance, RunwayRecoveryExecutor, runways_match, select_runway
-from .refueling import encode_refueling_command
+from .refueling import add, encode_refueling_command, norm, relative_state, scale, sub
 from .refueling_control import RefuelingConfig
 from .refueling_feed import RefuelingFeed
-from .refueling_profile import RefuelingProfile
+from .refueling_profile import RefuelingProfile, RefuelingRadioSequence
 from .refueling_rendezvous import RendezvousProfile
 from .refueling_setup import RefuelingSetupClient
 from .refueling_stations import station_for
-from .runway_suitability import choose_traffic_side, isa_density_ratio
+from .runway_suitability import choose_traffic_side, isa_density_ratio, non_isa_density_scale
 from .safety import SafetyGate
+from .session_timing import (
+    GC_TIMER,
+    SIMULATION_RATE_MAX,
+    SIMULATION_RATE_MIN,
+    GarbageCollectionTimer,
+    SimulationRateMonitor,
+)
+from .session_timing import (
+    REFUELING_RATE_WINDOW_S as REFUELING_RATE_WINDOW_S,
+)
+from .session_timing import (
+    SIMULATION_RATE_MAX_AGE_S as SIMULATION_RATE_MAX_AGE_S,
+)
+from .session_timing import (
+    SIMULATION_RATE_WINDOW_S as SIMULATION_RATE_WINDOW_S,
+)
 from .tanker_directory import TankerDirectorySource, latest_tanker_directory, newest_dcs_log
+from .taxi import latest_airfield_surface
 from .theater import detect_theater_map
 
 ARM_CONFIRMATION = "ARM DCS AI PILOT"
 # The control thread reads dcs.log for mission state at this interval, not on
 # every telemetry packet (about 100 Hz).
 MISSION_LOG_POLL_INTERVAL_S = 0.2
-
-
-class _GarbageCollectionTimer:
-    """Longest Python garbage-collection pause, which stops every thread."""
-
-    def __init__(self) -> None:
-        self.started_at: float | None = None
-        self.longest_s = 0.0
-
-    def __call__(self, phase: str, _info: dict) -> None:
-        if phase == "start":
-            self.started_at = time.perf_counter()
-        elif self.started_at is not None:
-            self.longest_s = max(self.longest_s, time.perf_counter() - self.started_at)
-            self.started_at = None
-
-
-GC_TIMER = _GarbageCollectionTimer()
-gc.callbacks.append(GC_TIMER)
+_GarbageCollectionTimer = GarbageCollectionTimer
 DEFAULT_MAX_DESCENT_MPS = 12.0
 # Qualified-source Tacview diagnostics put the 90th/95th percentiles of banked
 # Al Dhafra sink samples at 2,643/3,131 fpm.  Preserve the tighter default in
 # every other phase, but do not make a normal final turn trip its own guard.
 FINAL_TURN_MAX_DESCENT_MPS = 16.0
-SIMULATION_RATE_MIN = 0.75
-SIMULATION_RATE_MAX = 1.25
-SIMULATION_RATE_WINDOW_S = 0.75
-SIMULATION_RATE_MAX_AGE_S = 2.0
-# Every profile evaluates the rate over a longer window once available: a
-# 0.3 s stall reads 0.57x over 0.75 s but ~0.9x over 3 s, while sustained
-# acceleration or pause still fails. Landing joined refueling after live
-# 2026-10-06 run 6: DCS logged exact 1x (100 frames, +1.000 s model time per
-# second) while a receiver-side stall read 0.63x and released control.
-REFUELING_RATE_WINDOW_S = 3.0
 # Native frames have stalled for up to ~0.28 s; allow several before pausing.
 PRACTICE_RELEASE_WAIT_S = 1.0
 GO_AROUND_HANDOFF_MIN_AGL_FT = 1_200.0
@@ -156,12 +144,7 @@ class FlightSession:
         self._latest_mission_received_at = 0.0
         self._last_mission_sequence = -1
         self._previous_model_time: float | None = None
-        self._simulation_rate_anchor_model_time: float | None = None
-        self._simulation_rate_anchor_received_at: float | None = None
-        self._simulation_rate: float | None = None
-        self._simulation_rate_measured_at: float | None = None
-        self._simulation_rate_window_s: float | None = None
-        self._rate_history: deque[tuple[float, float]] = deque()
+        self._rate_monitor = SimulationRateMonitor()
         self._last_packet_sequence = -1
         self._last_command = AxisCommand()
         self._last_error: str | None = None
@@ -176,6 +159,14 @@ class FlightSession:
         self._rendezvous: RendezvousProfile | None = None
         self._rendezvous_failure: str | None = None
         self._refueling_radio_thread: Thread | None = None
+        self._mission_director: MissionDirector | None = None
+        self._mission_tanker_source: TankerDirectorySource | None = None
+        self._mission_tanker_last_poll_s: float = 0.0
+        self._mission_refuel_log_path: Path | None = None
+        self._mission_refuel_feed: RefuelingFeed | None = None
+        self._mission_radio_sequence: RefuelingRadioSequence | None = None
+        self._mission_radio_attempts: dict[str, float] = {}
+        self._mission_radio_error: str | None = None
 
     def start(self) -> None:
         with self._lock:
@@ -199,6 +190,7 @@ class FlightSession:
             self._landing_profile = None
             self._recovery_profile = None
             self._profile_guidance = None
+            self._close_mission_director_locked()
             self._close_refueling_profile_locked()
             self.controller.reset()
             self._reset_simulation_rate_locked()
@@ -244,6 +236,11 @@ class FlightSession:
             self._running = False
             self._close_refueling_profile_locked()
 
+    def latest_snapshot(self) -> tuple[Telemetry | None, AxisCommand]:
+        """Return the latest telemetry sample and last axis command under lock."""
+        with self._lock:
+            return self._latest, self._last_command
+
     def set_directive(self, directive: FlightDirective) -> dict[str, Any]:
         validated = self.safety.validate_directive(directive)
         with self._lock:
@@ -272,9 +269,14 @@ class FlightSession:
                 )
             now = time.monotonic()
             telemetry = self._require_fresh_telemetry_locked(now)
-            assert telemetry.heading_deg is not None
-            assert telemetry.altitude_ft is not None
-            assert telemetry.ias_kts is not None
+            if (
+                telemetry.heading_deg is None
+                or telemetry.altitude_ft is None
+                or telemetry.ias_kts is None
+            ):
+                raise FlightSessionError(
+                    "fresh telemetry is missing heading, altitude, or airspeed"
+                )
             directive = FlightDirective(
                 heading_deg=telemetry.heading_deg,
                 altitude_ft=telemetry.altitude_ft,
@@ -364,6 +366,12 @@ class FlightSession:
                         source="F16LT selected runway",
                     )
                 )
+            atmosphere_scale = non_isa_density_scale(
+                telemetry.position_m.y,
+                self._airframe.density_ratio,
+            )
+            wind_sample = self._airframe.wind
+            gust_kts = 0.0 if wind_sample is None else wind_sample.gust_mps * MPS_TO_KNOTS
             try:
                 selected, basis = select_runway(
                     tuple(catalog),
@@ -372,6 +380,8 @@ class FlightSession:
                     airbase=airbase,
                     designator=runway_designator,
                     weight_lb=self._airframe.weight_lb,
+                    atmosphere_scale=atmosphere_scale,
+                    gust_kts=gust_kts,
                 )
                 traffic_side, side_basis = choose_traffic_side(
                     selected, tuple(catalog), traffic_side
@@ -386,6 +396,8 @@ class FlightSession:
                 cruise_altitude_ft=telemetry.altitude_ft,
                 runway_source=selected.source,
                 selection_basis=basis,
+                arrival_terrain_m=selected.terrain_arrival_m,
+                departure_terrain_m=selected.terrain_departure_m,
             )
             self._profile_guidance = self._recovery_profile.guidance(
                 telemetry,
@@ -544,6 +556,95 @@ class FlightSession:
             self._last_command = AxisCommand()
             return self._status_locked(time.monotonic())
 
+    def _close_mission_director_locked(self) -> None:
+        self._mission_director = None
+        self._mission_tanker_source = None
+        self._mission_refuel_log_path = None
+        self._mission_radio_sequence = None
+        self._mission_radio_attempts = {}
+        self._mission_radio_error = None
+        if self._mission_refuel_feed is not None:
+            with suppress(Exception):
+                self._mission_refuel_feed.close()
+            self._mission_refuel_feed = None
+
+    def prepare_universal_mission(
+        self,
+        plan: FullFlightPlan,
+        *,
+        log_path: str = "",
+    ) -> dict[str, Any]:
+        """Prepare (disarmed) a gate-to-gate universal mission from live DCS telemetry."""
+        with self._lock:
+            now = time.monotonic()
+            telemetry = self._require_fresh_telemetry_locked(now)
+            if telemetry.aircraft != "F-16C_50":
+                raise FlightSessionError("universal mission requires an occupied F-16C_50")
+            self._latch_disarm_locked("preparing universal mission")
+            self._landing_profile = None
+            self._recovery_profile = None
+            self._profile_guidance = None
+            self._rendezvous = None
+            self._close_refueling_profile_locked()
+            self._close_mission_director_locked()
+
+            mission = self._latest_mission if self._mission_fresh_locked(now) else None
+            directory = getattr(self._mission_log_source, "directory", None)
+            catalog = merged_catalog(
+                () if mission is None else mission.nearby_runways(),
+                () if directory is None else directory.entries,
+            )
+            if not catalog:
+                raise FlightSessionError(
+                    "the live DCS runway catalogue is empty; wait for Mission Hook v8"
+                )
+            resolved_log = Path(log_path) if log_path else newest_dcs_log()
+            surface = (
+                latest_airfield_surface(resolved_log, airbase=plan.departure_airbase)
+                if resolved_log is not None and resolved_log.is_file()
+                else None
+            )
+            self._mission_director = MissionDirector(
+                plan,
+                runway_catalog=catalog,
+                surface_map=surface,
+            )
+            if plan.tanker_id and resolved_log is not None and resolved_log.is_file():
+                self._mission_tanker_source = TankerDirectorySource(resolved_log)
+                # Delay opening RefuelingFeed until rendezvous reaches COMPLETE (200 m aft
+                # on a straight tanker leg) so earlier turns never poison the feed.
+                self._mission_refuel_log_path = resolved_log
+                self._mission_refuel_feed = None
+            return self._status_locked(time.monotonic())
+
+    def fly_universal_mission(
+        self,
+        confirmation: str,
+        plan: FullFlightPlan,
+        *,
+        log_path: str = "",
+    ) -> dict[str, Any]:
+        """Prepare and arm a gate-to-gate universal mission in one guarded call."""
+        if confirmation != ARM_CONFIRMATION:
+            raise FlightSessionError(
+                f"arming requires the exact confirmation phrase: {ARM_CONFIRMATION}"
+            )
+        self.prepare_universal_mission(plan, log_path=log_path)
+        return self.arm(confirmation)
+
+    def cancel_universal_mission(
+        self,
+        reason: str = "Codex cancelled universal mission",
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._latch_disarm_locked(reason[:240] or "Codex cancelled universal mission")
+            if self._latest is not None:
+                self._send_locked(AxisCommand(), self._latest, armed=False)
+            self._close_mission_director_locked()
+            self.controller.reset()
+            self._publish_overlay_locked(time.monotonic())
+            return self._status_locked(time.monotonic())
+
     def cancel_landing_profile(
         self,
         reason: str = "Codex cancelled the landing profile",
@@ -555,6 +656,7 @@ class FlightSession:
             self._landing_profile = None
             self._recovery_profile = None
             self._profile_guidance = None
+            self._close_mission_director_locked()
             self._close_refueling_profile_locked()
             self.controller.reset()
             self._publish_overlay_locked(time.monotonic())
@@ -689,22 +791,131 @@ class FlightSession:
                 action, mission=mission, tanker_id=tanker_id)
 
     def _start_refueling_radio_locked(self, telemetry: Telemetry, now: float) -> None:
-        profile = self._refueling_profile
-        if (not self._armed or profile is None or profile.radio_mission is None
-                or not dcs_ack_matches(telemetry, self._session_id)
-                or (self._refueling_radio_thread is not None
-                    and self._refueling_radio_thread.is_alive())):
+        if (
+            not self._armed
+            or not dcs_ack_matches(telemetry, self._session_id)
+            or (
+                self._refueling_radio_thread is not None
+                and self._refueling_radio_thread.is_alive()
+            )
+        ):
             return
-        action = profile.next_radio_action(telemetry, now)
+        profile = self._refueling_profile
+        if profile is not None:
+            if profile.radio_mission is None:
+                return
+            action = profile.next_radio_action(telemetry, now)
+            if action is None:
+                return
+            # Reserve once before starting the worker. Failure never queues a retry.
+            profile.radio_attempts[action] = telemetry.model_time
+            self._refueling_radio_thread = Thread(
+                target=self._run_refueling_radio, args=(profile, self._session_id, action),
+                name="dcs-ai-pilot-refueling-radio", daemon=True,
+            )
+            self._refueling_radio_thread.start()
+            return
+
+        director = self._mission_director
+        feed = self._mission_refuel_feed
+        if (
+            director is None
+            or director.phase != "AERIAL_REFUEL"
+            or director.refueling is None
+            or director.refueling.stage != "WAIT_CLEARANCE"
+            or feed is None
+            or feed.latest is None
+            or self._mission_radio_error is not None
+        ):
+            return
+        frame = feed.latest
+        obs = frame.observation
+        if obs.door_open is not True or obs.contact is not False or obs.ready_precontact:
+            return
+        if self._mission_radio_sequence is None:
+            self._mission_radio_sequence = RefuelingRadioSequence(obs.receiver_id)
+        while feed.radio_events:
+            self._mission_radio_sequence.observe(feed.radio_events.popleft())
+        current_tanker = replace(
+            obs.tanker,
+            position_m=add(
+                obs.tanker.position_m,
+                scale(
+                    obs.tanker.velocity_mps,
+                    max(0.0, telemetry.model_time - frame.ownship.model_time),
+                ),
+            ),
+        )
+        precontact = director.refueling.config.precontact_m
+        for rel in (
+            relative_state(frame.ownship, obs.tanker),
+            relative_state(telemetry, current_tanker),
+        ):
+            if norm(sub(rel.position_m, precontact)) >= 2.0 or norm(rel.velocity_mps) >= 0.4:
+                return
+        action = None
+        if "intent" not in self._mission_radio_attempts:
+            action = "intent"
+        elif (
+            "ready" not in self._mission_radio_attempts
+            and self._mission_radio_sequence.can_call_ready(frame.ownship.model_time)
+        ):
+            action = "ready"
         if action is None:
             return
-        # Reserve once before starting the worker. Failure never queues a retry.
-        profile.radio_attempts[action] = telemetry.model_time
+        self._mission_radio_attempts[action] = telemetry.model_time
+        tanker_id = director.plan.tanker_id
         self._refueling_radio_thread = Thread(
-            target=self._run_refueling_radio, args=(profile, self._session_id, action),
-            name="dcs-ai-pilot-refueling-radio", daemon=True,
+            target=self._run_mission_refueling_radio,
+            args=(director, self._session_id, tanker_id, action),
+            name="dcs-ai-pilot-mission-refuel-radio",
+            daemon=True,
         )
         self._refueling_radio_thread.start()
+
+    def _run_mission_refueling_radio(
+        self, director: MissionDirector, session_id: str, tanker_id: str, action: str
+    ) -> None:
+        def same_authority() -> bool:
+            return (
+                self._running
+                and self._armed
+                and self._mission_director is director
+                and director.phase == "AERIAL_REFUEL"
+                and self._session_id == session_id
+            )
+
+        @contextmanager
+        def dispatch_guard(_native_state):
+            with self._lock:
+                if not same_authority():
+                    raise FlightSessionError("mission refueling radio authority was withdrawn")
+                if action == "intent" and self._mission_radio_sequence is not None:
+                    frame = (
+                        None
+                        if self._mission_refuel_feed is None
+                        else self._mission_refuel_feed.latest
+                    )
+                    if frame is not None:
+                        self._mission_radio_sequence.intent_dispatched_at = frame.ownship.model_time
+                yield
+
+        try:
+            result = RefuelingSetupClient().request(
+                action,
+                tanker_id=tanker_id,
+                dispatch_guard=dispatch_guard,
+            )
+            if not result["dispatched"]:
+                raise FlightSessionError("native refueling radio dispatch was not confirmed")
+        except Exception as exc:
+            with self._lock:
+                if same_authority():
+                    self._mission_radio_error = f"mission refueling radio failed: {exc}"
+                    self._last_error = self._mission_radio_error
+                    self._latch_disarm_locked("refueling radio failed; no automatic retry")
+                    if self._latest is not None:
+                        self._send_locked(AxisCommand(), self._latest, armed=False)
 
     def _run_refueling_radio(self, profile: RefuelingProfile, session_id: str,
                              action: str) -> None:
@@ -805,7 +1016,8 @@ class FlightSession:
         After any stall the backlog is old: a command answering a queued
         packet carries an expiry already in DCS's past.
         """
-        assert self._receiver is not None
+        if self._receiver is None:
+            raise FlightSessionError("telemetry receiver socket is not initialized")
         drained = 0
         if not isinstance(self._receiver, socket.socket):
             # Test bridges hand over one frame per iteration by design.
@@ -825,7 +1037,8 @@ class FlightSession:
         return telemetry, mission, drained
 
     def _control_loop(self) -> None:
-        assert self._receiver is not None
+        if self._receiver is None:
+            raise FlightSessionError("telemetry receiver socket is not initialized")
         while not self._stop_event.is_set():
             candidate: Telemetry | None = None
             mission_candidate: MissionState | None = None
@@ -960,7 +1173,94 @@ class FlightSession:
                     continue
                 self._previous_model_time = telemetry.model_time
                 try:
-                    if self._refueling_profile is not None:
+                    if self._mission_director is not None:
+                        mission = (
+                            self._latest_mission if self._mission_fresh_locked(now) else None
+                        )
+                        tanker_contact = None
+                        tanker_time_s = None
+                        refuel_obs = None
+                        refuel_ownship = None
+                        if (
+                            self._mission_tanker_source is not None
+                            and self._mission_director.phase == "TANKER_RENDEZVOUS"
+                        ):
+                            if (
+                                self._mission_tanker_source.latest is None
+                                or now - self._mission_tanker_last_poll_s >= 0.25
+                            ):
+                                self._mission_tanker_source.poll()
+                                self._mission_tanker_last_poll_s = now
+                            tdir = self._mission_tanker_source.latest
+                            if tdir is not None:
+                                tanker_contact = tdir.find(self._mission_director.plan.tanker_id)
+                                tanker_time_s = tdir.model_time
+                        need_refuel_feed = (
+                            self._mission_director.phase == "AERIAL_REFUEL"
+                            or (
+                                self._mission_director.phase == "TANKER_RENDEZVOUS"
+                                and self._mission_director.rendezvous is not None
+                                and self._mission_director.rendezvous.stage == "COMPLETE"
+                            )
+                        )
+                        if (
+                            need_refuel_feed
+                            and self._mission_refuel_feed is None
+                            and self._mission_refuel_log_path is not None
+                            and self._mission_director.plan.tanker_id
+                        ):
+                            self._mission_refuel_feed = RefuelingFeed(
+                                self._mission_refuel_log_path,
+                                self._mission_director.plan.tanker_id,
+                            )
+                        if not need_refuel_feed and self._mission_refuel_feed is not None:
+                            with suppress(Exception):
+                                self._mission_refuel_feed.close()
+                            self._mission_refuel_feed = None
+                        if self._mission_refuel_feed is not None:
+                            try:
+                                frame = self._mission_refuel_feed.poll(now=now)
+                                if self._mission_director.phase == "AERIAL_REFUEL":
+                                    max_age = (
+                                        self._mission_director.refueling.config.max_feed_wall_age_s
+                                        if self._mission_director.refueling is not None
+                                        else 0.5
+                                    )
+                                    frame = self._mission_refuel_feed.require_fresh(
+                                        now=now, max_age_s=max_age
+                                    )
+                                elif frame is None:
+                                    frame = self._mission_refuel_feed.latest
+                            except ValueError:
+                                if self._mission_director.phase == "AERIAL_REFUEL":
+                                    raise
+                                # Pre-handoff transient frame during rendezvous COMPLETE:
+                                # reopen cleanly at EOF instead of aborting join-up.
+                                with suppress(Exception):
+                                    self._mission_refuel_feed.close()
+                                self._mission_refuel_feed = None
+                                frame = None
+                            if frame is not None:
+                                refuel_obs = frame.observation
+                                refuel_ownship = frame.ownship
+                            if (
+                                self._mission_radio_sequence is not None
+                                and self._mission_refuel_feed is not None
+                            ):
+                                while self._mission_refuel_feed.radio_events:
+                                    self._mission_radio_sequence.observe(
+                                        self._mission_refuel_feed.radio_events.popleft()
+                                    )
+                        command = self._mission_director.update(
+                            telemetry,
+                            dt=dt,
+                            mission=mission,
+                            tanker_contact=tanker_contact,
+                            tanker_time_s=tanker_time_s,
+                            refueling_obs=refuel_obs,
+                            refueling_ownship=refuel_ownship,
+                        )
+                    elif self._refueling_profile is not None:
                         command = self._refueling_profile.update(telemetry, now)
                     elif self._recovery_profile is not None:
                         # Never a stale packet: its on-ground flag could be old.
@@ -1028,6 +1328,21 @@ class FlightSession:
 
                 if (
                     self._armed
+                    and self._mission_director is not None
+                    and self._mission_director.complete
+                ):
+                    self._latch_disarm_locked("universal flight mission completed")
+                    self._send_locked(
+                        AxisCommand(
+                            gear_down=True if (telemetry.agl_m or 0.0) < 15.0 else None,
+                            wheel_brake=(telemetry.agl_m or 0.0) < 15.0,
+                        ),
+                        telemetry,
+                        armed=False,
+                    )
+                    self._publish_overlay_locked(now)
+                elif (
+                    self._armed
                     and self._profile_guidance is not None
                     and self._profile_guidance.control_stage == "STOPPED"
                 ):
@@ -1049,6 +1364,7 @@ class FlightSession:
             # A rewound mission timeline invalidates the selected tanker.
             self._rendezvous = None
             self._profile_guidance = None
+            self._close_mission_director_locked()
             self._close_refueling_profile_locked()
             self._latch_disarm_locked("DCS model time reset; re-arm is required")
         if candidate.sequence <= self._last_packet_sequence:
@@ -1093,6 +1409,16 @@ class FlightSession:
             if self._refueling_profile is not None:
                 encoder = encode_refueling_command
                 extra["disconnect"] = self._refueling_profile.disconnect_requested
+            elif (
+                self._mission_director is not None
+                and self._mission_director.phase == "AERIAL_REFUEL"
+                and self._mission_director.refueling is not None
+                and self._mission_director.refueling.last_guidance is not None
+            ):
+                encoder = encode_refueling_command
+                extra["disconnect"] = (
+                    self._mission_director.refueling.last_guidance.disconnect_requested
+                )
             packet = encoder(
                 command,
                 session_id=self._session_id,
@@ -1159,67 +1485,34 @@ class FlightSession:
             and now - self._latest_mission_received_at <= self.config.mission_timeout_s
         )
 
+    @property
+    def _simulation_rate(self) -> float | None:
+        return self._rate_monitor.rate
+
+    @_simulation_rate.setter
+    def _simulation_rate(self, value: float | None) -> None:
+        self._rate_monitor.rate = value
+
+    @property
+    def _simulation_rate_measured_at(self) -> float | None:
+        return self._rate_monitor.measured_at
+
+    @_simulation_rate_measured_at.setter
+    def _simulation_rate_measured_at(self, value: float | None) -> None:
+        self._rate_monitor.measured_at = value
+
     def _reset_simulation_rate_locked(self) -> None:
-        self._simulation_rate_anchor_model_time = None
-        self._simulation_rate_anchor_received_at = None
-        self._simulation_rate = None
-        self._simulation_rate_measured_at = None
-        self._simulation_rate_window_s = None
-        self._rate_history: deque[tuple[float, float]] = deque()
+        self._rate_monitor.reset()
 
     def _observe_simulation_rate_locked(
         self,
         telemetry: Telemetry,
         received_at: float,
     ) -> None:
-        """Estimate DCS model-time rate over a window long enough to reject packet jitter."""
-
-        history = self._rate_history
-        if history and telemetry.model_time < history[-1][1]:
-            history.clear()
-        history.append((received_at, telemetry.model_time))
-        while len(history) > 2 and history[1][0] <= received_at - REFUELING_RATE_WINDOW_S:
-            history.popleft()
-        anchor_model_time = self._simulation_rate_anchor_model_time
-        anchor_received_at = self._simulation_rate_anchor_received_at
-        if anchor_model_time is None or anchor_received_at is None:
-            self._simulation_rate_anchor_model_time = telemetry.model_time
-            self._simulation_rate_anchor_received_at = received_at
-            return
-        real_elapsed = received_at - anchor_received_at
-        if real_elapsed < SIMULATION_RATE_WINDOW_S:
-            return
-        model_elapsed = telemetry.model_time - anchor_model_time
-        if model_elapsed < 0.0:
-            self._reset_simulation_rate_locked()
-            self._simulation_rate_anchor_model_time = telemetry.model_time
-            self._simulation_rate_anchor_received_at = received_at
-            return
-        self._simulation_rate = model_elapsed / max(real_elapsed, 1e-6)
-        self._simulation_rate_measured_at = received_at
-        self._simulation_rate_window_s = real_elapsed
-        self._simulation_rate_anchor_model_time = telemetry.model_time
-        self._simulation_rate_anchor_received_at = received_at
+        self._rate_monitor.observe(telemetry, received_at)
 
     def _simulation_rate_failure_locked(self, now: float) -> str | None:
-        if not self.config.simulation_rate_guard:
-            return None
-        if self._simulation_rate is None or self._simulation_rate_measured_at is None:
-            return "DCS simulation rate is not established; hold 1x until measured"
-        measurement_age = max(0.0, now - self._simulation_rate_measured_at)
-        if measurement_age > SIMULATION_RATE_MAX_AGE_S:
-            return "DCS simulation-rate measurement became stale; re-arm at 1x"
-        rate = self._simulation_rate
-        history = self._rate_history
-        if len(history) > 1 and history[-1][0]-history[0][0] >= REFUELING_RATE_WINDOW_S*.9:
-            rate = (history[-1][1]-history[0][1]) / (history[-1][0]-history[0][0])
-        if not SIMULATION_RATE_MIN <= rate <= SIMULATION_RATE_MAX:
-            return (
-                "DCS simulation rate left the guarded 1x range "
-                f"({rate:.2f}x measured; "
-                f"required {SIMULATION_RATE_MIN:.2f}-{SIMULATION_RATE_MAX:.2f}x)"
-            )
-        return None
+        return self._rate_monitor.failure_reason(now, enabled=self.config.simulation_rate_guard)
 
     def _require_fresh_telemetry_locked(self, now: float) -> Telemetry:
         if not self._running:
@@ -1260,6 +1553,10 @@ class FlightSession:
         simulation_rate_failure = self._simulation_rate_failure_locked(time.monotonic())
         if simulation_rate_failure is not None:
             return simulation_rate_failure
+        if self._mission_director is not None:
+            if telemetry.aircraft != "F-16C_50":
+                return "universal mission requires an occupied F-16C_50"
+            return None
         if self._refueling_profile is not None:
             profile = self._refueling_profile
             failure = profile.arming_failure(telemetry, time.monotonic())
@@ -1369,6 +1666,8 @@ class FlightSession:
         return None
 
     def _envelope_failure_locked(self, telemetry: Telemetry, now: float) -> str | None:
+        if self._mission_director is not None:
+            return self._mission_director.envelope_failure(telemetry)
         if self._refueling_profile is not None:
             return self._refueling_profile.envelope_failure(telemetry, now)
         if self._landing_profile is None and self._recovery_profile is None:
@@ -1384,7 +1683,8 @@ class FlightSession:
             profile_runway = self._recovery_profile.runway
         else:
             phase = self._latest_mission.phase
-            assert self._landing_profile is not None
+            if self._landing_profile is None:
+                raise FlightSessionError("landing profile is not prepared")
             profile_runway = self._landing_profile.runway
         if phase == "DEBRIEF":
             phase = "ROLLOUT"
@@ -1728,26 +2028,9 @@ class FlightSession:
                 fresh and telemetry is not None and telemetry.occupied and telemetry.controllable
             ),
             "telemetry_age_s": None if age is None else round(age, 3),
-            "simulation_timing": {
-                "guard_enabled": self.config.simulation_rate_guard,
-                "estimated_rate_x": (
-                    None if self._simulation_rate is None else round(self._simulation_rate, 3)
-                ),
-                "compatible_with_control": (
-                    self._simulation_rate_failure_locked(now) is None
-                ),
-                "required_rate_x": [SIMULATION_RATE_MIN, SIMULATION_RATE_MAX],
-                "measurement_age_s": (
-                    None
-                    if self._simulation_rate_measured_at is None
-                    else round(max(0.0, now - self._simulation_rate_measured_at), 3)
-                ),
-                "measurement_window_s": (
-                    None
-                    if self._simulation_rate_window_s is None
-                    else round(self._simulation_rate_window_s, 3)
-                ),
-            },
+            "simulation_timing": self._rate_monitor.summary(
+                now, enabled=self.config.simulation_rate_guard,
+            ),
             "control_timing": {
                 **{
                     (key[:-2] + "_ms" if key.endswith("_s") else key):
@@ -1821,6 +2104,13 @@ class FlightSession:
             },
             "refueling_profile": None if self._refueling_profile is None
             else self._refueling_profile.status(now),
+            "universal_mission": None
+            if self._mission_director is None
+            else (
+                {"prepared": True, "phase": self._mission_director.phase}
+                if self._mission_director.last_status is None
+                else {"prepared": True, **self._mission_director.last_status.as_dict()}
+            ),
             "tanker_rendezvous": {
                 "active": self._rendezvous is not None,
                 "last_failure": self._rendezvous_failure,

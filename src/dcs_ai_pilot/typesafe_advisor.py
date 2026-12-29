@@ -7,8 +7,10 @@ never constitutes arming authorization or replaces a deterministic flight guard.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -16,7 +18,10 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 MODEL = "jev-1.13.0"
+_MODEL_PIN = re.compile(r"jev-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 ENDPOINT = "https://api.typesafe.ai/v1/systemone"
 INPUT_USD_PER_MILLION = 0.042  # Published 2026-09-30; an estimate, not an invoice.
 APPROACH_STAGES = frozenset({"FINAL_TURN", "FINAL", "SHORT_FINAL", "FLARE"})
@@ -219,21 +224,69 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class TypeSafeAdvisor:
+def validate_jev_model(model: Any) -> str:
+    if not isinstance(model, str) or _MODEL_PIN.fullmatch(model) is None:
+        raise AdvisorError("Pin an exact versioned Jev model for reproducible evaluation")
+    return model
+
+
+class _TypeSafeTransport:
+    """Shared authenticated, redirect-disabled transport for TypeSafe adapters."""
+
     def __init__(
         self, *, api_key: str | None = None, model: str = MODEL, timeout_s: float = 5.0,
     ) -> None:
-        self._key = api_key if api_key is not None else api_key_available()
-        if not self._key or not self._key.isascii() or any(c.isspace() for c in self._key):
+        if api_key is not None and not isinstance(api_key, str):
+            raise AdvisorError(
+                "Set TYPESAFE_API_KEY securely in the process or Windows user environment"
+            )
+        self.key = api_key if api_key is not None else api_key_available()
+        if (
+            not self.key
+            or any(not 33 <= ord(character) <= 126 for character in self.key)
+        ):
             raise AdvisorError(
                 "Set TYPESAFE_API_KEY securely in the process or Windows user environment"
             )
         if finite(timeout_s) is None or timeout_s <= 0:
             raise AdvisorError("TypeSafe timeout must be positive and finite")
-        if model in {"jev-latest", "jev-preview"} or not model.startswith("jev-"):
-            raise AdvisorError("Pin a versioned Jev model for reproducible evaluation")
-        self.model, self.timeout_s = model, timeout_s
-        self._opener = urllib.request.build_opener(_NoRedirect())
+        self.model = validate_jev_model(model)
+        self.timeout_s = float(timeout_s)
+        self.opener = urllib.request.build_opener(_NoRedirect())
+
+    def post_json(
+        self, payload: bytes, *, max_response_bytes: int = 512_000
+    ) -> tuple[bytes, float]:
+        request = urllib.request.Request(
+            ENDPOINT,
+            data=payload,
+            headers={"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        started = time.perf_counter()
+        with self.opener.open(request, timeout=self.timeout_s) as response:
+            raw = response.read(max_response_bytes + 1)
+        latency_ms = round((time.perf_counter() - started) * 1000, 3)
+        if len(raw) > max_response_bytes:
+            raise AdvisorError("TypeSafe response exceeds the response limit")
+        return raw, latency_ms
+
+
+class TypeSafeAdvisor:
+    def __init__(
+        self, *, api_key: str | None = None, model: str = MODEL, timeout_s: float = 5.0,
+    ) -> None:
+        self._transport = _TypeSafeTransport(api_key=api_key, model=model, timeout_s=timeout_s)
+        self.model = self._transport.model
+        self.timeout_s = self._transport.timeout_s
+
+    @property
+    def _opener(self) -> Any:
+        return self._transport.opener
+
+    @_opener.setter
+    def _opener(self, value: Any) -> None:
+        self._transport.opener = value
 
     def evaluate(self, state: dict[str, Any], *, horizon_s: float = 10.0) -> Advice:
         if finite(horizon_s) is None or horizon_s <= 0:
@@ -244,18 +297,11 @@ class TypeSafeAdvisor:
         ).encode("utf-8")
         if len(payload) > 64_000:
             raise AdvisorError("adviser request exceeds its compact-state limit")
-        request = urllib.request.Request(
-            ENDPOINT, data=payload,
-            headers={"Authorization": f"Bearer {self._key}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        started = time.perf_counter()
         try:
-            with self._opener.open(request, timeout=self.timeout_s) as response:
-                raw = response.read(512_001)
-            if len(raw) > 512_000:
-                raise AdvisorError("TypeSafe response exceeds the response limit")
+            raw, latency_ms = self._transport.post_json(payload, max_response_bytes=512_000)
             body = json.loads(raw)
+        except AdvisorError:
+            raise
         except urllib.error.HTTPError as exc:
             # Do not log server bodies, headers or exception reprs (may contain secrets).
             raise AdvisorError(f"TypeSafe HTTP {exc.code}; no retry of stale telemetry") from None
@@ -263,6 +309,4 @@ class TypeSafeAdvisor:
             raise AdvisorError(f"TypeSafe request failed ({type(exc).__name__})") from None
         except (UnicodeError, json.JSONDecodeError):
             raise AdvisorError("TypeSafe returned invalid JSON") from None
-        return parse_advice(
-            body, model=self.model, latency_ms=round((time.perf_counter() - started) * 1000, 3),
-        )
+        return parse_advice(body, model=self.model, latency_ms=latency_ms)

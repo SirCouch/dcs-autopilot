@@ -39,6 +39,7 @@ def run_flight_trial(
     output: Path, *, log: Path, mission: Path, tanker_id: str,
     duration_s: float = 180, wait_ready_s: float = 0, confirmation: str | None = None,
     max_tanker_angular_rate_rps: float = .035,
+    max_tanker_roll_rate_rps: float | None = None,
     session: FlightSession | None = None, client: PracticeClient | None = None,
     contact_calibration: Path | None = None, target_fuel_gain: float | None = None,
     require_turn: bool = True, target_fuel_fraction: float | None = None,
@@ -65,6 +66,7 @@ def run_flight_trial(
         raise ValueError("choose either a relative fuel gain or an absolute fuel target")
     config = RefuelingConfig(await_ready_precontact=True,
                              max_tanker_angular_rate_rps=max_tanker_angular_rate_rps,
+                             max_tanker_roll_rate_rps=max_tanker_roll_rate_rps,
                              target_fuel_gain=target_fuel_gain)
     if target_fuel_fraction is not None:
         config = replace(config, target_fuel_fraction=target_fuel_fraction)
@@ -181,6 +183,7 @@ def run_flight_trial(
                 tanker_id, str(log), precontact_only=False,
                 maximum_duration_s=duration_s,
                 max_tanker_angular_rate_rps=max_tanker_angular_rate_rps,
+                max_tanker_roll_rate_rps=max_tanker_roll_rate_rps,
                 radio_mission=str(mission.resolve()), contact_m=config.contact_m,
                 target_fuel_gain=target_fuel_gain, target_fuel_fraction=target_fuel_fraction,
                 throttle_trim=throttle_trim,

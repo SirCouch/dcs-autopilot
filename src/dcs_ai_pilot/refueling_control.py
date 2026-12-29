@@ -10,6 +10,7 @@ import math
 from collections import deque
 from dataclasses import asdict, dataclass, replace
 
+from .airframe import AirframeEstimator
 from .config import MAX_COMMAND_TTL_S
 from .control import _slew
 from .models import AxisCommand, Telemetry, Vec3, clamp, wrap_radians
@@ -126,8 +127,16 @@ class RefuelingConfig:
     # Integral of vertical-speed error. The live F-16 stick has a ~+/-0.04 dead
     # zone (no vertical response; measured over ~9000 acknowledged samples), so a
     # proportional-only law parked 1.6 m low during the third live trial.
-    pitch_integral_gain: float = 0.0015
-    pitch_integral_limit: float = 0.08
+    pitch_integral_gain: float = 0.003
+    pitch_integral_limit: float = 0.09
+    # Bounded anti-windup roll-trim integrator to cancel asymmetric wing-store
+    # / lateral-CG rolling moments without lagging tanker roll-ins.
+    roll_integral_gain: float = 0.12
+    roll_integral_limit: float = 0.08
+    # Bank induced-drag throttle feedforward and derivative bank-lift pitch
+    # feedforward for sustained and rolling-in/out tanker turns.
+    bank_throttle_feedforward: float = 0.12
+    bank_rollin_pitch_feedforward: float = 0.50
     # Vertical position-to-speed gain (/s). Breakaway and separation move tens
     # of metres where precision does not matter; with the heavy three-tank jet
     # and ~0.2 s latency the full gain saturated pitch into a +/-6 m limit cycle.
@@ -176,6 +185,8 @@ class RefuelingConfig:
         tuning = (self.contact_acceptance_m, self.contact_wait_s, self.pitch_velocity_gain,
                   self.throttle_proportional_gain, self.throttle_integral_gain,
                   self.pitch_integral_gain, self.pitch_integral_limit,
+                  self.roll_integral_gain, self.roll_integral_limit,
+                  self.bank_throttle_feedforward, self.bank_rollin_pitch_feedforward,
                   self.vertical_position_gain, self.separation_vertical_gain,
                   self.separation_vertical_speed_mps)
         if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
@@ -188,6 +199,10 @@ class RefuelingConfig:
                 or not .002 <= self.throttle_integral_gain <= .02
                 or not 0 <= self.pitch_integral_gain <= .05
                 or not 0 <= self.pitch_integral_limit <= .12
+                or not 0 <= self.roll_integral_gain <= .5
+                or not 0 <= self.roll_integral_limit <= .15
+                or not 0 <= self.bank_throttle_feedforward <= .4
+                or not 0 <= self.bank_rollin_pitch_feedforward <= 1.5
                 or not .1 <= self.vertical_position_gain <= .6
                 or not .05 <= self.separation_vertical_gain <= .6
                 or not .3 <= self.separation_vertical_speed_mps <= 2):
@@ -252,9 +267,13 @@ class RefuelingController:
         self._previous = AxisCommand(throttle=self.config.throttle_trim)
         self._speed_integral = 0.0
         self._pitch_integral = 0.0
+        self._roll_integral = 0.0
         self._prior_vertical_speed: float | None = None
         self._prior_closure: float | None = None
+        self._prior_bank_load_excess: float | None = None
+        self._bank_load_rate = 0.0
         self._vertical_acceleration = self._closure_acceleration = 0.0
+        self._airframe = AirframeEstimator()
         self.last_guidance: RefuelingGuidance | None = None
 
     def _transition(self, stage: str, reason: str, now: float) -> None:
@@ -302,6 +321,7 @@ class RefuelingController:
             own.model_time,
             obs.sequence,
         )
+        self._airframe.update(own)
         now = own.model_time
         # Align the tanker pose with the ownship timestamp, for bounded latency.
         # Rotation is deliberately not extrapolated: reject age >150 ms above.
@@ -521,34 +541,74 @@ class RefuelingController:
             self._closure_acceleration += alpha * (
                 (v.x-self._prior_closure)/dt-self._closure_acceleration)
         self._prior_vertical_speed, self._prior_closure = own.vertical_speed_mps, v.x
+        # Gentle bounded weight and dynamic-pressure gain scheduling using live
+        # export v3 load/IAS telemetry (neutral 1.0 at nominal 13,600 kg / 268 KCAS).
+        gross_mass_kg = self._airframe.gross_mass_kg
+        mass_scale = (
+            1.0
+            if gross_mass_kg is None
+            else clamp((gross_mass_kg / 13_600.0) ** 0.5, 0.85, 1.20)
+        )
+        ias_scale = (
+            clamp((138.0 / own.ias_mps) ** 0.35, 0.88, 1.15)
+            if own.ias_mps is not None and own.ias_mps > 60.0
+            else 1.0
+        )
+        bank_load_excess = 1.0 / max(math.cos(own.bank_rad), 0.70) - 1.0
+        bank_load_rate = 0.0
+        if self._prior_bank_load_excess is not None:
+            raw_bank_rate = (bank_load_excess - self._prior_bank_load_excess) / dt
+            alpha_bank = 1.0 - math.exp(-dt / 0.25)
+            self._bank_load_rate += alpha_bank * (raw_bank_rate - self._bank_load_rate)
+            bank_load_rate = clamp(self._bank_load_rate, -0.5, 0.5)
+        self._prior_bank_load_excess = bank_load_excess
+
         speed_error = desired_local_velocity.x - v.x
         # Learn the thrust needed by this receiver/load/altitude within the
         # existing actuator range. The former +/-0.2 trim bound prevented the
         # V6 receiver from returning aft even after its relative speed settled.
         # Freeze integration that would push an already saturated output farther
         # into saturation; integration in the unwinding direction stays enabled.
-        proportional = (speed_error-self._closure_acceleration) \
+        proportional = (
+            (speed_error - self._closure_acceleration)
             * self.config.throttle_proportional_gain
+            * mass_scale
+        )
+        bank_throttle_ff = self.config.bank_throttle_feedforward * bank_load_excess
         candidate_integral = clamp(
             self._speed_integral + speed_error * dt * self.config.throttle_integral_gain,
-            0.15-self.config.throttle_trim, 0.85-self.config.throttle_trim,
+            0.15 - self.config.throttle_trim,
+            0.85 - self.config.throttle_trim,
         )
-        requested_throttle = self.config.throttle_trim + proportional + candidate_integral
+        requested_throttle = (
+            self.config.throttle_trim + proportional + bank_throttle_ff + candidate_integral
+        )
         if ((requested_throttle >= .15 or speed_error > 0)
                 and (requested_throttle <= .85 or speed_error < 0)):
             self._speed_integral = candidate_integral
         throttle = clamp(
-            self.config.throttle_trim + proportional + self._speed_integral, 0.15, 0.85
+            self.config.throttle_trim + proportional + bank_throttle_ff + self._speed_integral,
+            0.15,
+            0.85,
         )
-        # Heading follows air-relative velocity. Infer horizontal wind from
-        # ownship TAS and heading, retaining the existing crab in a crosswind.
-        tas = own.tas_mps or own.ias_mps
-        horizontal_tas = math.sqrt(max(1, tas * tas - own.vertical_speed_mps**2))
-        wind_x = own.velocity_mps.x - horizontal_tas * math.cos(own.heading_rad)
-        wind_z = own.velocity_mps.z - horizontal_tas * math.sin(own.heading_rad)
+        # Heading follows air-relative velocity. Prefer export v3 measured wind
+        # directly (DCS LoGetTrueAirSpeed returns inertial ground speed, which
+        # corrupts TAS-inferred wind in crosswinds and turning orbits).
+        if own.wind_mps is not None:
+            wind_x = own.wind_mps.x
+            wind_z = own.wind_mps.z
+            horizontal_tas = math.hypot(
+                own.velocity_mps.x - wind_x,
+                own.velocity_mps.z - wind_z,
+            )
+        else:
+            tas = own.tas_mps or own.ias_mps
+            horizontal_tas = math.sqrt(max(1.0, tas * tas - own.vertical_speed_mps**2))
+            wind_x = own.velocity_mps.x - horizontal_tas * math.cos(own.heading_rad)
+            wind_z = own.velocity_mps.z - horizontal_tas * math.sin(own.heading_rad)
         desired_heading = math.atan2(desired_velocity.z - wind_z, desired_velocity.x - wind_x)
         heading_error = wrap_radians(desired_heading - own.heading_rad)
-        speed = max(60, horizontal_tas)
+        speed = max(60.0, horizontal_tas)
         # Coordinate-turn feedforward avoids lag behind a turning tanker.
         tanker_yaw_rate = -tanker.angular_velocity_rps.y
         desired_bank = clamp(
@@ -556,37 +616,74 @@ class RefuelingController:
             -math.radians(30),
             math.radians(30),
         )
-        roll_rate = 0 if own.angular_velocity_rps is None else own.angular_velocity_rps.x
+        roll_rate = 0.0 if own.angular_velocity_rps is None else own.angular_velocity_rps.x
         # Following bank angle alone lags a tanker rolling into its orbit.
         # Project world angular velocity onto the tanker longitudinal axis and
         # lead that roll while damping the receiver's relative roll rate. The
         # nominal 70 deg/s axis response remains an unqualified DCS calibration.
         tanker_roll_rate = dot(tanker.angular_velocity_rps, tanker.forward)
-        roll = clamp((desired_bank - own.bank_rad) * 1.3
-                     + tanker_roll_rate / math.radians(70)
-                     - (roll_rate-tanker_roll_rate) * .2, -.30, .30)
+        bank_error = desired_bank - own.bank_rad
+        proportional_roll = (
+            bank_error * 1.3 * ias_scale
+            + tanker_roll_rate / math.radians(70)
+            - (roll_rate - tanker_roll_rate) * 0.2
+        )
+        roll_limit = self.config.roll_integral_limit
+        candidate_roll_integral = clamp(
+            self._roll_integral + bank_error * dt * self.config.roll_integral_gain,
+            -roll_limit,
+            roll_limit,
+        )
+        requested_roll = proportional_roll + candidate_roll_integral
+        if (
+            abs(tanker_roll_rate) < 0.015
+            and abs(roll_rate) < 0.08
+            and abs(bank_error) < math.radians(10.0)
+            and (requested_roll <= 0.30 or bank_error < 0)
+            and (requested_roll >= -0.30 or bank_error > 0)
+        ):
+            self._roll_integral = candidate_roll_integral
+        roll = clamp(proportional_roll + self._roll_integral, -0.30, 0.30)
         # Rate-response stress cases need enough correction around neutral to
         # arrest drift with unequal push/pull authority and a small deadband.
         # Preserve the acceleration lead, maximum axis and slew constraints.
         # This gain still requires a new shadow/bounded DCS qualification.
         vertical_error = desired_velocity.y - own.vertical_speed_mps
-        proportional_pitch = ((vertical_error - .8*self._vertical_acceleration)
-                              * self.config.pitch_velocity_gain)
-        # Integrate only near steady state (the dead-zone case: persistent
-        # error, no vertical acceleration) and never farther into saturation.
-        # Large transients such as an untrimmed startup must not wind it up.
+        proportional_pitch = (
+            (vertical_error - 0.8 * self._vertical_acceleration)
+            * self.config.pitch_velocity_gain
+            * ias_scale
+        )
+        bank_pitch_ff = clamp(
+            bank_load_rate * self.config.bank_rollin_pitch_feedforward,
+            -0.04,
+            0.04,
+        )
+        # Integrate only near steady state (dead-zone, CG pitch-trim offset, or
+        # fuel-transfer weight shift: persistent error, low vertical accel) and
+        # never farther into saturation. Large transients must not wind it up.
         limit = self.config.pitch_integral_limit
         candidate_pitch_integral = clamp(
             self._pitch_integral + vertical_error * dt * self.config.pitch_integral_gain,
-            -limit, limit)
-        requested_pitch = proportional_pitch + candidate_pitch_integral
-        if (abs(vertical_error) < 1.0 and abs(self._vertical_acceleration) < .3
-                and (requested_pitch <= .18 or vertical_error < 0)
-                and (requested_pitch >= -.18 or vertical_error > 0)):
+            -limit,
+            limit,
+        )
+        requested_pitch = proportional_pitch + bank_pitch_ff + candidate_pitch_integral
+        if (
+            abs(vertical_error) < 2.0
+            and abs(self._vertical_acceleration) < 0.3
+            and (requested_pitch <= 0.18 or vertical_error < 0)
+            and (requested_pitch >= -0.18 or vertical_error > 0)
+        ):
             self._pitch_integral = candidate_pitch_integral
-        pitch = clamp(proportional_pitch + self._pitch_integral, -0.18, 0.18)
+        pitch = clamp(proportional_pitch + bank_pitch_ff + self._pitch_integral, -0.18, 0.18)
+        pitch_slew_rate = (
+            0.85
+            if self.stage == "STABILIZE" and abs(vertical_error) > 3.0
+            else 0.25
+        )
         command = AxisCommand(
-            pitch=_slew(self._previous.pitch, pitch, 0.25 * dt),
+            pitch=_slew(self._previous.pitch, pitch, pitch_slew_rate * dt),
             roll=_slew(self._previous.roll, roll, 0.35 * dt),
             # Reduce thrust promptly during overspeed; additions remain gradual.
             throttle=_slew(self._previous.throttle, throttle,

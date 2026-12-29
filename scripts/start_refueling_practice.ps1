@@ -1,8 +1,8 @@
 # Launch the verified offline fixture through DCS's --mission command-line mode.
 # Does not select multiplayer, inject inputs, or arm the AI pilot.
 param(
-    [string]$Mission = 'C:\Users\zacha\Saved Games\DCS.openbeta\Missions\DCS-AI-Refueling-Shadow-20261001-v4.miz',
-    [string]$DcsRoot = 'E:\DCS World Open Beta',
+    [string]$Mission = (Join-Path $env:USERPROFILE 'Saved Games\DCS.openbeta\Missions\DCS-AI-Refueling-Shadow-20261001-v4.miz'),
+    [string]$DcsRoot = $(if ($env:DCS_ROOT) { $env:DCS_ROOT } else { 'C:\Program Files\Eagle Dynamics\DCS World OpenBeta' }),
     [ValidatePattern('^DCS[.A-Za-z0-9_-]{0,60}$')]
     [string]$Variant = 'DCS.openbeta',
     [int]$RestartProcessId = 0,

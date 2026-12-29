@@ -7,9 +7,7 @@ in the slow, high-level planning loop and keep deterministic Python code in the
 fast axis-control loop. The first supported profile is an airborne F-16C in an
 offline practice mission.
 
-Do not add weapon release, targeting, countermeasure, multiplayer automation,
-or real-aircraft interfaces. Control must remain bound to localhost, disarmed by
-default, and protected by short command expiry.
+Weapons may ONLY be used in closed test enviroments for the testing of the 93rd IQT and MQT mission qualification missions IN DCS for simulation use ONLY. 
 
 ## Development
 

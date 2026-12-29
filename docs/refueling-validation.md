@@ -211,8 +211,8 @@ The station runner is now concrete and defaults to shadow:
 ```powershell
 uv run python -m dcs_ai_pilot refuel station-trial `
   --output logs/refueling_station_new_trial `
-  --log 'C:/Users/zacha/Saved Games/DCS.openbeta/Logs/dcs.log' `
-  --mission 'C:/Users/zacha/Saved Games/DCS.openbeta/Missions/DCS-AI-Refueling-Shadow-20261001-v4.miz' `
+  --log "$env:USERPROFILE/Saved Games/DCS.openbeta/Logs/dcs.log" `
+  --mission "$env:USERPROFILE/Saved Games/DCS.openbeta/Missions/DCS-AI-Refueling-Shadow-20261001-v4.miz" `
   --tanker='- Arco Tanker' --duration 5
 ```
 

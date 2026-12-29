@@ -7,10 +7,12 @@ local loggedLines = {}
 local sent = {}
 local relayLines = {}
 local directoryLines = {}
+local surfaceLines = {}
 local missionTime = 0.0
 local callbacks = nil
 local realTime = 10.0
 local ownshipInAir = true
+local ownshipPoint = { x = -216000.0, y = 180.0, z = -168000.0 }
 
 package.loaded["socket"] = nil
 package.preload["socket"] = function()
@@ -55,6 +57,8 @@ missionScriptEnvironment.env = {
         loggedLines[#loggedLines + 1] = message
         if string.sub(message, 1, 23) == "DCS_AI_PILOT_DIRECTORY|" then
             directoryLines[#directoryLines + 1] = message
+        elseif string.sub(message, 1, 29) == "DCS_AI_PILOT_AIRFIELD_SURFACE" then
+            surfaceLines[#surfaceLines + 1] = message
         else
             relayLines[#relayLines + 1] = message
         end
@@ -68,10 +72,27 @@ missionScriptEnvironment.atmosphere = {
     getWind = function(_point) return { x = -5.5, y = 0.0, z = 2.25 } end,
 }
 missionScriptEnvironment.land = {
+    SurfaceType = { LAND = 1, SHALLOW_WATER = 2, WATER = 3, ROAD = 4, RUNWAY = 5 },
+    getSurfaceType = function(point)
+        if math.abs(point.x - (-210000.0)) < 2200 and math.abs(point.y - (-174000.0)) < 2200 then
+            return 5
+        end
+        return 1
+    end,
     getHeight = function(point)
         -- A 900.5 m ridge just south of Far Field 01 (north 120000, east 300000).
         if point.x > 110000 and point.x < 119500 and math.abs(point.y - 300000) < 6000 then
             return 900.5
+        end
+        -- A 650.5 m peak east of Far Field 02 (north 140000, east 300000):
+        -- clear of pattern abeam samples (0.7 NM = 1296 m), inside departure of 09
+        -- and arrival of 27.
+        if math.abs(point.x - 140000) < 1000 and point.y > 303500 and point.y < 312000 then
+            return 650.5
+        end
+        -- A 480.5 m mesa north of Twin Field's northern parallel runway 13.
+        if point.x > 251200 and point.x < 254500 and math.abs(point.y - 300000) < 6000 then
+            return 480.5
         end
         return 15.0 + (point.x + point.y) * 0.000001
     end,
@@ -79,6 +100,11 @@ missionScriptEnvironment.land = {
 local testAirbase = {
     getName = function() return "Al Dhafra, AFB" end,
     getPoint = function() return { x = -210000.0, y = 16.0, z = -174000.0 } end,
+    getParking = function()
+        return {
+            { Term_Index = 12, Term_Type = 72, vTerminalPos = { x = -210200.0, y = 16.0, z = -174400.0 } },
+        }
+    end,
     getRunways = function()
         return {
             {
@@ -125,7 +151,7 @@ missionScriptEnvironment.coalition = {
                 getPlayerName = function() return "Test|Pilot" end,
                 inAir = function() return ownshipInAir end,
                 getPoint = function()
-                    return { x = -216000.0, y = 180.0, z = -168000.0 }
+                    return ownshipPoint
                 end,
             },
         }
@@ -276,11 +302,60 @@ assert(string.find(directoryText, "Far Field 14,09,90", 1, true), "distant field
 assert(string.find(directoryText, "Far Field 14,27,270", 1, true), "reciprocal missing")
 assert(string.find(directoryText, ",DCS_API,-5.5,2.25", 1, true), "directory wind missing")
 -- Pattern terrain: runway 09 lands east, so the southern ridge is on its right
--- and on the left of the reciprocal 27.
+-- and on the left of the reciprocal 27. Far Field 02 has a 650.5 m eastern peak
+-- on the departure corridor of 09 and the arrival corridor of 27.
 assert(string.find(directoryText, "Far Field 01,09,90[^|]-,DCS_API,%-5%.5,2%.25,15%.[%d]+,900%.5"),
-    "right-side pattern terrain missing")
+    "right-side pattern terrain missing: " .. directoryText)
 assert(string.find(directoryText, "Far Field 01,27,270[^|]-,DCS_API,%-5%.5,2%.25,900%.5,15%.[%d]+"),
-    "left-side pattern terrain missing")
+    "left-side pattern terrain missing: " .. directoryText)
+assert(string.find(directoryText, "Far Field 02,09,90[^|]-,DCS_API,%-5%.5,2%.25,15%.[%d]+,15%.[%d]+,15%.[%d]+,650%.5"),
+    "departure corridor terrain missing on Far Field 02 09: " .. directoryText)
+assert(string.find(directoryText, "Far Field 02,27,270[^|]-,DCS_API,%-5%.5,2%.25,15%.[%d]+,15%.[%d]+,650%.5,15%.[%d]+"),
+    "arrival corridor terrain missing on Far Field 02 27: " .. directoryText)
+
+-- Parallel-runway terrain cache isolation: two parallel strips with identical
+-- name "13" separated by 2 km must not collide in TerrainCache.
+local twinBase = {
+    getName = function() return "Twin Field" end,
+    getPoint = function() return { x = 250000.0, y = 20.0, z = 300000.0 } end,
+    getRunways = function()
+        return {
+            {
+                Name = "13",
+                course = -math.rad(90.0),
+                length = 3000.0,
+                width = 45.0,
+                position = { x = 248000.0, y = 20.0, z = 300000.0 },
+            },
+            {
+                Name = "13",
+                course = -math.rad(90.0),
+                length = 3000.0,
+                width = 45.0,
+                position = { x = 250000.0, y = 20.0, z = 300000.0 },
+            },
+        }
+    end,
+}
+local prevBases = allTestAirbases
+allTestAirbases = { twinBase }
+missionScriptEnvironment.DCSAIPilotRunwayDirectory.rows = nil
+missionScriptEnvironment.DCSAIPilotRunwayDirectory.emitted_t = -1e9
+missionScriptEnvironment.DCSAIPilotExternalRelay("Test|Pilot")
+local twinLine = directoryLines[#directoryLines]
+assert(string.find(twinLine, "Twin Field,13,90[^|]-,248000[^|]-,DCS_API,%-5%.5,2%.25,15%.[%d]+,15%.[%d]+"),
+    "southern parallel 13 should not inherit northern mesa: " .. twinLine)
+assert(string.find(twinLine, "Twin Field,13,90[^|]-,250000[^|]-,DCS_API,%-5%.5,2%.25,480%.5,15%.[%d]+"),
+    "northern parallel 13 missing its own left-side mesa: " .. twinLine)
+allTestAirbases = prevBases
+missionScriptEnvironment.DCSAIPilotRunwayDirectory.rows = nil
+missionScriptEnvironment.DCSAIPilotRunwayDirectory.emitted_t = missionTime
+-- Drop the extra twin directory line from the count assertions below.
+table.remove(directoryLines)
+table.remove(relayLines)
+table.remove(loggedLines)
+table.remove(loggedLines)
+missionScriptEnvironment.DCSAIPilotRunwayDirectory.generation = 1
 assert(scriptingCalls >= 2, "return-discarding scripting path was not exercised")
 assert(missionCalls >= 1, "mission compatibility dispatch was not exercised")
 assert(maximumCallLength < 4096, "bridge injection exceeded DCS's safe call size")
@@ -294,7 +369,9 @@ assert(#directoryLines == 3, "directory re-emitted inside its period")
 realTime = 10.3
 missionTime = 301.0
 ownshipInAir = false
+ownshipPoint = { x = -210200.0, y = 16.0, z = -174400.0 }
 missionScriptEnvironment.F16LT = nil
+assert(#surfaceLines == 0, "surface scan must not emit while airborne")
 callbacks.onSimulationFrame()
 assert(#relayLines == 2, "inactive structured relay missing")
 assert(#directoryLines == 6, "directory not re-emitted after its period")
@@ -306,6 +383,11 @@ assert(
     string.find(relayLines[2], "|nearby_runway_count=12", 1, true),
     "generic no-F16LT runway catalogue missing"
 )
+assert(#surfaceLines == 1, "expected one airfield surface scan while on ground, got " .. #surfaceLines)
+assert(string.find(surfaceLines[1], '"schema":"DCSAI_SURFACE/1"', 1, true), surfaceLines[1])
+assert(string.find(surfaceLines[1], '"airbase":"Al Dhafra, AFB"', 1, true), surfaceLines[1])
+assert(string.find(surfaceLines[1], '"id":12,"type":72', 1, true), surfaceLines[1])
+assert(string.find(surfaceLines[1], '"rle":"', 1, true), surfaceLines[1])
 
 -- Relay installation runs on a short backoff after load/slot change and then
 -- only every 120 s; repeated whole-source injection stalled native frames.

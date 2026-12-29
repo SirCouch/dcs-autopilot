@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 import statistics
 import time
 from collections import Counter
@@ -211,6 +212,57 @@ def metrics(rows: list[tuple[bool, float]], *, threshold: float = 0.5) -> dict[s
     }
 
 
+def session_cluster_bootstrap_ci(
+    cases: list[dict[str, Any]],
+    score_fn: Any,
+    *,
+    resamples: int = 500,
+    seed: int = 20261001,
+) -> dict[str, Any]:
+    """Session-level cluster bootstrap 95% CIs for correlated within-flight snapshots."""
+    by_session: dict[str, list[tuple[bool, float]]] = {}
+    for case in cases:
+        score = score_fn(case)
+        if score is None:
+            continue
+        session = case["flight"].rsplit("-", 1)[0]
+        by_session.setdefault(session, []).append((bool(case["label"]), float(score)))
+    sessions = sorted(by_session)
+    if len(sessions) < 2:
+        return {"sessions": len(sessions), "resamples": 0, "auroc": None, "brier": None}
+    rng = random.Random(seed)
+    aurocs: list[float] = []
+    briers: list[float] = []
+    n_sessions = len(sessions)
+    for _ in range(resamples):
+        sampled: list[tuple[bool, float]] = []
+        for _idx in range(n_sessions):
+            sampled.extend(by_session[sessions[rng.randrange(n_sessions)]])
+        briers.append(statistics.mean((p - int(y)) ** 2 for y, p in sampled))
+        positives = [p for y, p in sampled if y]
+        negatives = [p for y, p in sampled if not y]
+        if positives and negatives:
+            aurocs.append(
+                sum((a > b) + 0.5 * (a == b) for a in positives for b in negatives)
+                / (len(positives) * len(negatives))
+            )
+
+    def _ci(values: list[float]) -> list[float] | None:
+        if len(values) < 20:
+            return None
+        ordered = sorted(values)
+        low = ordered[int(0.025 * (len(ordered) - 1))]
+        high = ordered[int(0.975 * (len(ordered) - 1))]
+        return [round(low, 4), round(high, 4)]
+
+    return {
+        "sessions": n_sessions,
+        "resamples": resamples,
+        "auroc": _ci(aurocs),
+        "brier": _ci(briers),
+    }
+
+
 def summarize(
     cases: list[dict[str, Any]], predictions: list[dict[str, Any]],
     *, horizon_s: float, threshold: float,
@@ -230,7 +282,12 @@ def summarize(
         for split in ("development", "test", "all"):
             selected = [case for case in cases if split == "all" or case["split"] == split]
             pairs = [(case["label"], score(case)) for case in selected if score(case) is not None]
-            result[split] = metrics(pairs, threshold=threshold)
+            split_metrics = metrics(pairs, threshold=threshold)
+            if pairs:
+                split_metrics["cluster_bootstrap_95ci"] = session_cluster_bootstrap_ci(
+                    selected, score,
+                )
+            result[split] = split_metrics
         warnings: dict[str, float] = {}
         positive_flights = {case["flight"] for case in cases if case["label"]}
         false_alarm_flights = set()

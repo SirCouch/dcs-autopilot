@@ -17,6 +17,7 @@ from dcs_ai_pilot.diagnostic_advisor import (
 )
 from dcs_ai_pilot.diagnostic_benchmark import benchmark, prepare_cases
 from dcs_ai_pilot.diagnostic_watch import watch
+from dcs_ai_pilot.landing_policy import LANDING_POLICY_VERSION
 from dcs_ai_pilot.typesafe_advisor import MODEL, AdvisorError
 from scripts import live_al_dhafra_landing as runner
 
@@ -38,7 +39,7 @@ def complete_row(t: float, session: str = "synthetic-a") -> dict:
         },
         "target_agl_ft": 400,
         "advisory_context": {
-            "profile": "93rd-F16-LT-PG", "policy_version": "f16-stabilized-final-v1",
+            "profile": "93rd-F16-LT-PG", "policy_version": LANDING_POLICY_VERSION,
             "trainer_phase": "FINAL",
             "runway": {"airbase": "Synthetic Test", "designator": "01", "heading_deg": 0,
                        "width_m": 45, "length_m": 3200, "threshold_x_m": 0,

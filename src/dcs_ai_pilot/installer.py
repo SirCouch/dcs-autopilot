@@ -14,12 +14,21 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EXPORTER_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotExport.lua"
 MISSION_HOOK_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotMissionHook.lua"
 PRACTICE_HOOK_SOURCE = PROJECT_ROOT / "dcs" / "DCSAIPilotPracticeHook.lua"
-PRACTICE_HOOK_MARKER = b"DCSAIPilotPracticeHook v3"
-EXPORTER_MARKER = b"DCSAIPilotExport v3"
+PRACTICE_HOOK_MARKER = b"DCSAIPilotPracticeHook v4"
+EXPORTER_MARKER = b"DCSAIPilotExport v5"
+MISSION_HOOK_MARKER = b"DCSAIPilotMissionHook v9"
 # Earlier managed exporters remain recognised for upgrade and removal.
-EXPORTER_MARKERS = (b"DCSAIPilotExport v2", EXPORTER_MARKER)
+EXPORTER_MARKERS = (
+    b"DCSAIPilotExport v2",
+    b"DCSAIPilotExport v3",
+    b"DCSAIPilotExport v4",
+    EXPORTER_MARKER,
+)
 PRACTICE_HOOK_MARKERS = (
-    b"DCSAIPilotPracticeHook v1", b"DCSAIPilotPracticeHook v2", PRACTICE_HOOK_MARKER,
+    b"DCSAIPilotPracticeHook v1",
+    b"DCSAIPilotPracticeHook v2",
+    b"DCSAIPilotPracticeHook v3",
+    PRACTICE_HOOK_MARKER,
 )
 MISSION_HOOK_MARKERS = (
     b"DCSAIPilotMissionHook v1",
@@ -28,6 +37,9 @@ MISSION_HOOK_MARKERS = (
     b"DCSAIPilotMissionHook v4",
     b"DCSAIPilotMissionHook v5",
     b"DCSAIPilotMissionHook v6",
+    b"DCSAIPilotMissionHook v7",
+    b"DCSAIPilotMissionHook v8",
+    MISSION_HOOK_MARKER,
 )
 BEGIN_MARKER = b"-- DCS AI Pilot BEGIN (managed by install_export.py)"
 END_MARKER = b"-- DCS AI Pilot END"
@@ -154,7 +166,7 @@ def install_variant(
     hook_source = mission_hook_source.read_bytes()
     if EXPORTER_MARKER not in source:
         raise RuntimeError(f"unrecognized exporter source: {exporter_source}")
-    if b"DCSAIPilotMissionHook v6" not in hook_source:
+    if MISSION_HOOK_MARKER not in hook_source:
         raise RuntimeError(f"unrecognized mission hook source: {mission_hook_source}")
     scripts = variant / "Scripts"
     export_lua = scripts / "Export.lua"
@@ -191,9 +203,7 @@ def install_variant(
         if dry_run:
             messages.append(f"would copy mission hook to {hook_destination}")
         else:
-            if hook_destination.exists() and not any(
-                marker in (current_hook or b"") for marker in MISSION_HOOK_MARKERS
-            ):
+            if hook_destination.exists():
                 messages.append(
                     f"backed up existing mission hook to {_backup(hook_destination).name}"
                 )

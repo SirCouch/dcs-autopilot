@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 import statistics
-from dataclasses import asdict, dataclass, replace
+from dataclasses import replace
 
-from .airframe import AirframeEstimator, braking_deceleration_mps2, isa_density_ratio
+from .airframe import AirframeEstimator, isa_density_ratio
 from .control import ControllerConfig, FlightController
 from .f16lt import (
     AEROBRAKE_TARGET_PITCH_DEG,
@@ -20,7 +20,6 @@ from .f16lt import (
     LANDING_WEIGHT_MAXIMUM_LB,
     LANDING_WEIGHT_MINIMUM_LB,
     PATTERN_ALTITUDE_AGL_FT,
-    TOUCHDOWN_AIMPOINT_FT,
     TOUCHDOWN_AIMPOINT_HALF_LENGTH_FT,
     TOUCHDOWN_TARGET_AOA_DEG,
     aerobrake_ideal_nose_down_kts,
@@ -31,10 +30,36 @@ from .f16lt import (
 )
 from .human_landings import DEFAULT_HUMAN_LANDING_REFERENCE, HumanLandingReference
 from .landing_decisions import LandingFacts, go_around_decision, rules_summary
+from .landing_guidance import (
+    COURSE_HOLD_TIME_CONSTANT_S as COURSE_HOLD_TIME_CONSTANT_S,
+)
+from .landing_guidance import (
+    FINAL_APPROACH_HEADING_BANK_GAIN,
+    PROFILE_NAME,
+    LandingGuidance,
+    course_hold_bank_gain,
+    stopping_distance_m,
+    touchdown_aimpoint_ft,
+)
+from .landing_guidance import (
+    LONG_LANDING_TOUCHDOWN_ALLOWANCE_S as LONG_LANDING_TOUCHDOWN_ALLOWANCE_S,
+)
+from .landing_guidance import (
+    ROLLOUT_BRAKE_RESERVE_M as ROLLOUT_BRAKE_RESERVE_M,
+)
+from .landing_guidance import (
+    ROLLOUT_BRAKE_RESPONSE_S as ROLLOUT_BRAKE_RESPONSE_S,
+)
+from .landing_guidance import (
+    SHORT_RUNWAY_AIMPOINT_FRACTION as SHORT_RUNWAY_AIMPOINT_FRACTION,
+)
+from .landing_guidance import (
+    SHORT_RUNWAY_MIN_AIMPOINT_FT as SHORT_RUNWAY_MIN_AIMPOINT_FT,
+)
 from .landing_policy import (
     APPROACH_PHASES,
     GO_AROUND_GATE_AGL_FT,
-    LANDING_POLICY_VERSION,
+    effective_alignment_angle_deg,
     missed_intercept_reason,
     unstable_final_reason,
 )
@@ -44,7 +69,6 @@ from .mission import (
     MissionState,
     Runway,
     RunwayGeometry,
-    RunwaySituation,
     gate_height_ft,
     runway_contact_height_m,
     runway_geometry,
@@ -54,8 +78,6 @@ from .models import MPS_TO_KNOTS, AxisCommand, FlightDirective, Telemetry, clamp
 from .pid import PID, PIDGains
 from .safety import SafetyGate, TargetLimits
 
-# Generic overhead profile; the 93rd F16LT trainer is an optional enrichment.
-PROFILE_NAME = "F16-OVERHEAD"
 GO_AROUND_LEVEL_OFF_START_AGL_FT = 1_000.0
 GO_AROUND_LEVEL_OFF_END_AGL_FT = 1_400.0
 GO_AROUND_RATE_LIMIT_START_FPM = 2_500.0
@@ -82,6 +104,13 @@ DOWNWIND_MAX_EXTENSION_NM = 2.0
 # 230-kt gate never passed live 2026-10-08 when the heavy jet's target was
 # 230 kt and it held 230.4-230.5.
 DOWNWIND_CAPTURE_SPEED_MARGIN_KTS = 5.0
+# The final turn starts no higher than this above its entry height. After the
+# break a light jet zooms on the downwind (the FLCS holds the turn's g as the
+# wings come level): live 2026-10-09 slot 6 (24,400 lb) began the turn 290 ft
+# high, sank 2,000-2,400 fpm to make it up, the sink guards cut its bank, and
+# it crossed centerline 39 degrees short. Short of it the downwind extends,
+# descending to the entry height (bounded by DOWNWIND_MAX_EXTENSION_NM).
+FINAL_TURN_ENTRY_HIGH_TOLERANCE_FT = 150.0
 DOWNWIND_CAPTURE_MAX_IAS_KTS = 230.0
 DOWNWIND_CAPTURE_MAX_BANK_DEG = 25.0
 # The initial's 0.03 deg/m (about 56 deg/NM). At the old 24 deg/NM the
@@ -188,14 +217,12 @@ DOWNWIND_MAX_SPACING_NM = 2.0
 FINAL_CAPTURE_MAX_BANK_DEG = 45.0
 FINAL_CAPTURE_BANK_PER_DEG = 3.0
 FINAL_CAPTURE_HEADING_BANK_GAIN = 3.0
-FINAL_APPROACH_HEADING_BANK_GAIN = 3.5
 # Straight legs to the centerline (recovery, initial) hold a crabbed course.
 # The generic 0.8-1.35 heading gains are a 12-21 s heading time constant at
 # 320 kt (tau = V / (g * gain)): in a 15-kt crosswind the jet drifted 100-160 m
 # before the crab took hold (live 2026-10-08; offline crosswind replay). The
 # gain scales with true airspeed for a 6-s time constant at any speed or
 # density altitude, within the final approach's live-flown 3.5.
-COURSE_HOLD_TIME_CONSTANT_S = 6.0
 # Pattern turns go the traffic way. The controller turns the shorter way, and
 # with both legs crabbed the downwind-to-final turn can exceed 180 degrees:
 # live 2026-10-08, right traffic at Al Dhafra (wind from 32 degrees right of
@@ -254,8 +281,6 @@ ROLLOUT_EARLY_BRAKE_MAX_KTS = 190.0
 # Live 2026-10-04 Al Dhafra braking measured 3.34 m/s^2 from 134 kt to a stop
 # (1.10 m/s^2 coasting); the model keeps its conservative 2.5 m/s^2.
 ROLLOUT_BRAKE_DECEL_MPS2 = 2.5
-ROLLOUT_BRAKE_RESERVE_M = 200.0
-ROLLOUT_BRAKE_RESPONSE_S = 1.0
 # Rollout steering (no nosewheel steering in the bridge: rudder only). Live
 # 2026-10-08 run 8 (30,450 lb, 7 m/s wind from 32 degrees right of the
 # runway) weathervaned right after touchdown and left the 60-m runway at
@@ -276,56 +301,6 @@ ROLLOUT_RUDDER_LIMIT = 1.0
 # Into-wind aileron keeps the upwind wing down on the rollout.
 ROLLOUT_INTO_WIND_ROLL_PER_DEG = 0.01
 ROLLOUT_INTO_WIND_ROLL_LIMIT = 0.15
-# Runway length shapes the landing, not only the break point.
-# - Aim point: 12 % of the runway, at most the grader's 1,000 ft and at least
-#   750 ft, so a short runway touches down earlier and keeps more pavement for
-#   the rollout. At 2,540 m and longer it is exactly 1,000 ft.
-# - Long landing: still airborne past the threshold with less runway left than
-#   this controller needs to stop (the rollout braking model plus time to
-#   settle onto the wheels) is a go-around, not a gamble on the brakes.
-SHORT_RUNWAY_AIMPOINT_FRACTION = 0.12
-SHORT_RUNWAY_MIN_AIMPOINT_FT = 750.0
-LONG_LANDING_TOUCHDOWN_ALLOWANCE_S = 2.0
-
-
-def course_hold_bank_gain(telemetry: Telemetry, minimum: float) -> float:
-    """Heading-to-bank gain for a COURSE_HOLD_TIME_CONSTANT_S heading response."""
-    speed = telemetry.true_airspeed_mps or telemetry.tas_mps or telemetry.ias_mps or 0.0
-    return clamp(
-        speed / (9.80665 * COURSE_HOLD_TIME_CONSTANT_S),
-        minimum, max(minimum, FINAL_APPROACH_HEADING_BANK_GAIN),
-    )
-
-
-def touchdown_aimpoint_ft(runway_length_m: float) -> float:
-    return clamp(
-        SHORT_RUNWAY_AIMPOINT_FRACTION * runway_length_m / FEET_TO_METERS,
-        SHORT_RUNWAY_MIN_AIMPOINT_FT,
-        TOUCHDOWN_AIMPOINT_FT,
-    )
-
-
-def stopping_distance_m(
-    ground_speed_mps: float, *, airborne: bool = False, mass_kg: float | None = None,
-    slope_percent: float = 0.0,
-) -> float:
-    """Pavement this controller needs to stop from ``ground_speed_mps``.
-
-    Ground speed already carries wind and air density. Braking is
-    brake-torque limited, so a heavier jet decelerates less
-    (``airframe.braking_deceleration_mps2``; 2.5 m/s^2 at 30,000 lb).
-    """
-
-    speed = max(0.0, ground_speed_mps)
-    float_m = speed * LONG_LANDING_TOUCHDOWN_ALLOWANCE_S if airborne else 0.0
-    # Uphill (positive slope in the landing direction) helps; downhill hurts.
-    deceleration = max(1.0, braking_deceleration_mps2(mass_kg) + 9.80665 * slope_percent / 100.0)
-    return (
-        float_m
-        + speed * speed / (2.0 * deceleration)
-        + speed * ROLLOUT_BRAKE_RESPONSE_S
-        + ROLLOUT_BRAKE_RESERVE_M
-    )
 FLARE_FLOAT_ALLOWANCE_FT = 1_250.0
 FLARE_CONTACT_REFERENCE_AGL_FT = 7.0
 FLARE_TOUCHDOWN_SINK_MPS = -0.8
@@ -386,69 +361,6 @@ FLARE_DECRAB_RUDDER_LIMIT = 0.35
 LANDING_HEADING_BANK_GAIN = 1.35
 
 
-@dataclass(frozen=True, slots=True)
-class LandingGuidance:
-    trainer_phase: str
-    control_stage: str
-    directive: FlightDirective
-    max_bank_deg: float
-    gear_down: bool | None
-    wheel_brake: bool
-    geometry: RunwayGeometry
-    situation: RunwaySituation
-    target_agl_ft: float
-    target_aoa_deg: float | None = None
-    landing_weight_lb: float | None = None
-    landing_weight_source: str | None = None
-    go_around_reason: str | None = None
-    stabilized_reference_kts: float | None = None
-    airframe: dict[str, object] | None = None
-
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "name": PROFILE_NAME,
-            "trainer_phase": self.trainer_phase,
-            "control_stage": self.control_stage,
-            "target": self.directive.as_dict(),
-            "maximum_bank_deg": self.max_bank_deg,
-            "gear_down": self.gear_down,
-            "wheel_brake": self.wheel_brake,
-            "runway_relative": self.situation.as_dict(),
-            "energy_reference": {
-                "target_aoa_deg": None
-                if self.target_aoa_deg is None
-                else round(self.target_aoa_deg, 1),
-                "estimated_landing_weight_lb": None
-                if self.landing_weight_lb is None
-                else round(self.landing_weight_lb),
-                "landing_weight_source": self.landing_weight_source,
-            },
-            "target_agl_ft": round(self.target_agl_ft),
-            "go_around_reason": self.go_around_reason,
-            "airframe": self.airframe,
-            "advisory_context": {
-                "policy_version": LANDING_POLICY_VERSION,
-                "profile": PROFILE_NAME,
-                "trainer_phase": self.trainer_phase,
-                "runway": asdict(self.situation.runway),
-                "target": {
-                    "airspeed_kts": self.directive.airspeed_kts,
-                    "source": self.directive.source,
-                    "id": f"{LANDING_POLICY_VERSION}:{self.control_stage}",
-                    "altitude_ft_msl": self.directive.altitude_ft,
-                    "height_above_threshold_ft": self.target_agl_ft,
-                },
-                "stabilized_reference_kts": self.stabilized_reference_kts,
-                "guard": {
-                    "active": self.go_around_reason is not None,
-                    "reasons": [] if self.go_around_reason is None else [self.go_around_reason],
-                },
-                "required_gear_down": self.gear_down,
-                "units": {"altitude": "ft", "airspeed": "kt", "angles": "deg"},
-            },
-        }
-
-
 class LandingProfileExecutor:
     """Translate the trainer's authoritative phase into bounded flight commands.
 
@@ -463,6 +375,7 @@ class LandingProfileExecutor:
         *,
         traffic_side: str = "left",
         human_reference: HumanLandingReference = DEFAULT_HUMAN_LANDING_REFERENCE,
+        departure_terrain_m: float | None = None,
     ) -> None:
         if traffic_side not in {"left", "right"}:
             raise ValueError("traffic_side must be 'left' or 'right'")
@@ -471,6 +384,26 @@ class LandingProfileExecutor:
         self.side = -1.0 if traffic_side == "left" else 1.0
         self.human_reference = human_reference
         self.touchdown_aimpoint_ft = touchdown_aimpoint_ft(runway.length_m)
+        self.departure_terrain_m = (
+            departure_terrain_m
+            if departure_terrain_m is not None and math.isfinite(departure_terrain_m)
+            else None
+        )
+        max_go_around_agl = max(
+            PATTERN_ALTITUDE_AGL_FT,
+            45_000.0 - runway.threshold_y_m / FEET_TO_METERS,
+        )
+        if self.departure_terrain_m is not None:
+            terrain_agl_ft = (
+                self.departure_terrain_m - runway.threshold_y_m
+            ) / FEET_TO_METERS + 1_000.0
+            self._go_around_target_agl_ft = clamp(
+                max(PATTERN_ALTITUDE_AGL_FT, terrain_agl_ft),
+                PATTERN_ALTITUDE_AGL_FT,
+                max_go_around_agl,
+            )
+        else:
+            self._go_around_target_agl_ft = PATTERN_ALTITUDE_AGL_FT
         self.airframe = AirframeEstimator()
         self._final_throttle_pid = PID(PIDGains(
             kp=LANDING_THROTTLE_SPEED_GAIN, ki=LANDING_THROTTLE_INTEGRAL_GAIN,
@@ -488,6 +421,7 @@ class LandingProfileExecutor:
         self._break_aoa_rate_deg_s = 0.0
         self._break_rollout_complete = False
         self._downwind_established = False
+        self._final_turn_started = False
         self._final_speed_kts: float | None = None
         self._last_final_speed_time_s: float | None = None
         self._final_speed_aoa_deg: float | None = None
@@ -520,6 +454,7 @@ class LandingProfileExecutor:
         self._go_around_reason: str | None = None
         self._go_around_rule: str | None = None
         self._last_guard_reference_kts: float | None = None
+        self._last_predicted_rollout_lateral_m: float | None = None
         self._last_guidance: LandingGuidance | None = None
         landing_safety = SafetyGate(
             TargetLimits(
@@ -692,6 +627,7 @@ class LandingProfileExecutor:
         self._break_aoa_rate_deg_s = 0.0
         self._break_rollout_complete = False
         self._downwind_established = False
+        self._final_turn_started = False
         self._final_speed_kts = None
         self._last_final_speed_time_s = None
         self._final_speed_aoa_deg = None
@@ -880,7 +816,7 @@ class LandingProfileExecutor:
             speed = 200.0
             max_bank = 15.0
             gear_down = None
-            target_agl = PATTERN_ALTITUDE_AGL_FT
+            target_agl = self._go_around_target_agl_ft
         elif phase in {"SEARCH", "ARMING"}:
             stage = "INITIAL_CAPTURE"
             heading = self._initial_heading(telemetry, geometry)
@@ -986,7 +922,15 @@ class LandingProfileExecutor:
         elif phase in {"PERCH", "FINAL_TURN"}:
             if self._downwind_capture_ready(telemetry, geometry):
                 self._downwind_established = True
-            if not self._downwind_established:
+            if self._downwind_established and not self._final_turn_started:
+                # Only hold a high aircraft on extended downwind while still in
+                # PERCH; once FINAL_TURN is active, enter turn recovery rather
+                # than pushing forward stick in DOWNWIND_CAPTURE.
+                self._final_turn_started = (
+                    phase == "FINAL_TURN"
+                    or self._final_turn_entry_ready(telemetry, geometry)
+                )
+            if not self._final_turn_started:
                 # F16LT's position-only perch gate can fire while the break is
                 # still rolling toward downwind. On the 2026-08-08 live pass
                 # it reported FINAL_TURN at 350 degrees for RWY 13, 42 degrees
@@ -1007,15 +951,35 @@ class LandingProfileExecutor:
                 stage = "FINAL_TURN"
                 # Lead the rollout toward runway heading.  Signed lineup is
                 # essential here: after a centerline crossing it reverses the
-                # correction immediately.  The old abs(lineup)/traffic-side
-                # law kept commanding the original side and let the aircraft
-                # drift 0.22 NM beyond centerline.
-                lineup = geometry.lineup_deg or 0.0
-                intercept = clamp(
-                    -lineup * FINAL_TURN_ROLLOUT_LEAD_GAIN,
-                    -FINAL_TURN_ROLLOUT_LEAD_LIMIT_DEG,
-                    FINAL_TURN_ROLLOUT_LEAD_LIMIT_DEG,
-                )
+                # correction immediately.  If the aircraft crosses to the far
+                # side of centerline (e.g. under a strong crosswind) before
+                # phase transitions to FINAL, apply the bounded centerline
+                # recapture intercept instead of a 0.25x lineup lead that
+                # flies nearly parallel to the runway.
+                spacing_on_pattern_side_m = geometry.lateral_m * self.side
+                course_offset = self._final_turn_course_offset_deg(telemetry)
+                if spacing_on_pattern_side_m < -self.runway.width_m * 0.5 and course_offset < 45.0:
+                    lookahead_m = max(
+                        FINAL_CENTERLINE_LOOKAHEAD_M,
+                        situation.touchdown_aimpoint_m - geometry.along_m,
+                    )
+                    pos_intercept_deg = math.degrees(
+                        math.atan2(-geometry.lateral_m, lookahead_m)
+                    )
+                    track_error_deg = situation.runway_track_error_deg or 0.0
+                    intercept = clamp(
+                        pos_intercept_deg * FINAL_CENTERLINE_POSITION_GAIN
+                        - track_error_deg * FINAL_CENTERLINE_DRIFT_GAIN,
+                        -FINAL_TURN_ROLLOUT_LEAD_LIMIT_DEG,
+                        FINAL_TURN_ROLLOUT_LEAD_LIMIT_DEG,
+                    )
+                else:
+                    lineup = geometry.lineup_deg or 0.0
+                    intercept = clamp(
+                        -lineup * FINAL_TURN_ROLLOUT_LEAD_GAIN,
+                        -FINAL_TURN_ROLLOUT_LEAD_LIMIT_DEG,
+                        FINAL_TURN_ROLLOUT_LEAD_LIMIT_DEG,
+                    )
                 heading = (
                     self.runway.heading_deg + intercept + self.wind_correction_deg(telemetry)
                 ) % 360.0
@@ -1026,13 +990,15 @@ class LandingProfileExecutor:
                 # upper target until a stable weight estimate is available.
                 speed = self._final_turn_speed_kts(
                     self._on_speed_target(telemetry, target_aoa),
-                    self._final_turn_course_offset_deg(telemetry),
+                    course_offset,
                 )
                 if self._landing_weight_lb is None:
                     speed = self._human_final_speed.maximum
-                max_bank = self._final_turn_bank_limit(telemetry, geometry)
+                max_bank = self._final_turn_bank_limit(
+                    telemetry, geometry, target_heading_deg=heading,
+                )
                 gear_down = True
-                heading_offset = self._final_turn_course_offset_deg(telemetry)
+                heading_offset = course_offset
                 target_agl, _ = self._final_turn_altitude_schedule(heading_offset)
                 if heading_offset < 90.0:
                     range_m = math.hypot(geometry.along_m, geometry.lateral_m)
@@ -1193,6 +1159,7 @@ class LandingProfileExecutor:
             landing_weight_source=self._landing_weight_source,
             go_around_reason=self._go_around_reason,
             stabilized_reference_kts=self._last_guard_reference_kts,
+            predicted_rollout_lateral_m=self._last_predicted_rollout_lateral_m,
             airframe={
                 **self.airframe.summary(self.runway.heading_deg),
                 "gust_increment_kts": round(self._gust_increment_kts(), 1),
@@ -1326,6 +1293,8 @@ class LandingProfileExecutor:
         self,
         telemetry: Telemetry,
         geometry: RunwayGeometry,
+        *,
+        target_heading_deg: float | None = None,
     ) -> float:
         """Choose a turn radius that is tangent to centerline, then roll out early.
 
@@ -1343,15 +1312,27 @@ class LandingProfileExecutor:
         )
         heading_offset = abs(angle_diff(current_heading, self.runway.heading_deg))
         course_offset = self._final_turn_course_offset_deg(telemetry)
+        entry_height_ft = (
+            None if telemetry.position_m is None
+            else (telemetry.position_m.y - self.runway.threshold_y_m) / FEET_TO_METERS
+        )
         spacing_on_pattern_side_m = geometry.lateral_m * self.side
         if spacing_on_pattern_side_m <= 0.0:
-            return max(
+            capture_offset = (
+                heading_offset
+                if target_heading_deg is None
+                else max(heading_offset, abs(angle_diff(current_heading, target_heading_deg)))
+            )
+            overshoot_bank = max(
                 8.0,
                 min(
                     20.0,
-                    heading_offset * FINAL_TURN_ROLLOUT_BANK_PER_DEG,
+                    capture_offset * FINAL_TURN_ROLLOUT_BANK_PER_DEG,
                 ),
             )
+            if entry_height_ft is not None and entry_height_ft < 350.0:
+                overshoot_bank = min(overshoot_bank, 18.0)
+            return overshoot_bank
 
         turn_denominator = max(
             1.0 - math.cos(math.radians(course_offset)),
@@ -1431,7 +1412,25 @@ class LandingProfileExecutor:
                     gate_bank_limit = 25.0 + FINAL_TURN_ROLLOUT_RATE_DEG_S * (
                         time_to_gate - FINAL_TURN_ROLLOUT_RESPONSE_LEAD_S - track_lag_s
                     )
-                    bank_limit = min(bank_limit, max(8.0, gate_bank_limit))
+                    # Do not slash bank to 8 degrees while still 20-35 degrees
+                    # off runway heading in a crosswind; keep turn authority to
+                    # finish aligning instead of sailing straight across final.
+                    min_align_bank = (
+                        min(35.0, heading_offset * 1.4)
+                        if heading_offset > 18.0
+                        else 8.0
+                    )
+                    bank_limit = min(bank_limit, max(min_align_bank, gate_bank_limit))
+
+        # Taper bank smoothly below the 20-degree 300-ft stability gate before
+        # crossing 330 ft AGL when aligned within 45 degrees of final.
+        if (
+            heading_offset < 45.0
+            and entry_height_ft is not None
+            and entry_height_ft < 450.0
+        ):
+            taper = clamp((entry_height_ft - 330.0) / 120.0, 0.0, 1.0)
+            bank_limit = min(bank_limit, 18.0 + 27.0 * taper)
 
         vertical_speed_fpm = (
             0.0
@@ -1449,10 +1448,6 @@ class LandingProfileExecutor:
         # at a still-qualified 1,912-fpm sink prevents centerline capture; keep
         # turn authority there and reserve progressive unloading for a rapidly
         # worsening 2,100-2,700-fpm descent.
-        entry_height_ft = (
-            None if telemetry.position_m is None
-            else (telemetry.position_m.y - self.runway.threshold_y_m) / FEET_TO_METERS
-        )
         below_entry_schedule = bool(
             entry_height_ft is not None and entry_height_ft < FINAL_TURN_ENTRY_AGL_FT - 50.0
         )
@@ -1661,6 +1656,16 @@ class LandingProfileExecutor:
             telemetry, self.runway.reciprocal_deg,
         )
         return (self.runway.reciprocal_deg + intercept + correction) % 360.0
+
+    def _final_turn_entry_ready(self, telemetry: Telemetry, geometry: RunwayGeometry) -> bool:
+        """Low enough to begin the final turn, or extended as far as allowed."""
+        height_ft = gate_height_ft(self.runway, telemetry)
+        past_perch_nm = (-geometry.along_m - abs(geometry.lateral_m)) / NM_M
+        return (
+            height_ft is None
+            or height_ft <= FINAL_TURN_ENTRY_AGL_FT + FINAL_TURN_ENTRY_HIGH_TOLERANCE_FT
+            or past_perch_nm > DOWNWIND_MAX_EXTENSION_NM
+        )
 
     def _downwind_capture_ready(
         self,
@@ -1967,6 +1972,7 @@ class LandingProfileExecutor:
         # Keep the original early-return and fallback ordering. The stored
         # reference is diagnostic context only, captured before target adaptation.
         self._last_guard_reference_kts = self._final_speed_kts
+        self._last_predicted_rollout_lateral_m = None
         # The stabilized-approach bands are heights above the runway, not radar
         # AGL, so terrain before the threshold cannot loosen or tighten them.
         agl_ft = gate_height_ft(self.runway, telemetry)
@@ -1985,27 +1991,31 @@ class LandingProfileExecutor:
             stabilized_reference = self._on_speed_target(telemetry, FINAL_TURN_AOA_DEG)
         stabilized_reference += self._gust_increment_kts()
         self._last_guard_reference_kts = stabilized_reference
-        heading_error = angle_diff(
+        nose_heading_error = angle_diff(
             self.runway.heading_deg if telemetry.heading_deg is None else telemetry.heading_deg,
             self.runway.heading_deg,
         )
         velocity = telemetry.velocity_mps
-        if (
-            phase in {"FINAL", "SHORT_FINAL"}
-            and velocity is not None
-            and math.hypot(velocity.x, velocity.z) >= 20.0
-        ):
-            # Wings level on final, a crosswind crab is correct flying; judge
-            # the track over the ground, not where the nose points.
-            heading_error = angle_diff(
+        track_error = (
+            angle_diff(
                 math.degrees(math.atan2(velocity.z, velocity.x)), self.runway.heading_deg,
             )
+            if velocity is not None and math.hypot(velocity.x, velocity.z) >= 20.0
+            else None
+        )
+        heading_error, _source = effective_alignment_angle_deg(
+            phase=phase,
+            heading_error_deg=nose_heading_error,
+            track_error_deg=track_error,
+        )
+        rollout_lateral_m = self._predicted_rollout_lateral_m(telemetry, geometry, phase)
+        self._last_predicted_rollout_lateral_m = rollout_lateral_m
         return unstable_final_reason(
             phase=phase, agl_ft=agl_ft, along_m=geometry.along_m,
             lateral_m=geometry.lateral_m, runway_width_m=self.runway.width_m,
             heading_error_deg=heading_error, bank_deg=math.degrees(telemetry.bank_rad or 0.0),
             ias_kts=telemetry.ias_kts, stabilized_reference_kts=stabilized_reference,
-            rollout_lateral_m=self._predicted_rollout_lateral_m(telemetry, geometry, phase),
+            rollout_lateral_m=rollout_lateral_m,
         )
 
     def _predicted_rollout_lateral_m(
@@ -2379,10 +2389,26 @@ class LandingProfileExecutor:
         previous_pitch = max(base.pitch, min_pitch)
         if self._final_turn_pitch_command is not None:
             previous_pitch = self._final_turn_pitch_command
+        # On the roll-out onto final, releasing aft turn pull back toward neutral
+        # must not be throttled to 0.20/s as the wings roll level; otherwise the
+        # 1.4 g turn pull converts into upward acceleration and balloons >500 fpm
+        # into a spurious UPWIND go-around before actual_vertical_speed catches up.
+        rollout_unload = (
+            course_offset <= FINAL_TURN_ROLLOUT_PUSH_COURSE_DEG
+            and previous_pitch > 0.0
+            and requested_pitch < previous_pitch
+            and (
+                actual_vertical_speed >= desired_vertical_speed
+                or (
+                    actual_vertical_speed > FINAL_TURN_SINK_GUARD_MPS
+                    and height_error_m <= 15.0
+                )
+            )
+        )
         slew_per_s = (
             FINAL_TURN_PULL_SLEW_PER_S
             if requested_pitch >= previous_pitch
-            else FINAL_TURN_FORWARD_SLEW_PER_S
+            else (1.10 if rollout_unload else FINAL_TURN_FORWARD_SLEW_PER_S)
         )
         pitch = previous_pitch + clamp(
             requested_pitch - previous_pitch,

@@ -109,10 +109,20 @@ class MCPServerTests(unittest.TestCase):
                 "list_tankers",
                 "prepare_tanker_rendezvous",
                 "cancel_tanker_rendezvous",
+                "get_airfield_surface_status",
+                "prepare_universal_mission",
+                "fly_universal_mission",
+                "cancel_universal_mission",
                 "arm_flight_control",
                 "disarm_flight_control",
             },
         )
+        self.assertTrue(by_name["get_airfield_surface_status"].annotations.read_only_hint)
+        self.assertFalse(by_name["get_airfield_surface_status"].annotations.destructive_hint)
+        self.assertFalse(by_name["prepare_universal_mission"].annotations.destructive_hint)
+        self.assertTrue(by_name["fly_universal_mission"].annotations.destructive_hint)
+        self.assertFalse(by_name["fly_universal_mission"].annotations.read_only_hint)
+        self.assertFalse(by_name["cancel_universal_mission"].annotations.destructive_hint)
         self.assertTrue(by_name["get_flight_status"].annotations.read_only_hint)
         self.assertTrue(by_name["get_practice_status"].annotations.read_only_hint)
         self.assertFalse(by_name["get_practice_status"].annotations.destructive_hint)

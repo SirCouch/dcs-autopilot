@@ -161,6 +161,10 @@ class RunwayCatalogEntry:
     # this landing direction, from hook v6. None when unknown.
     terrain_left_m: float | None = None
     terrain_right_m: float | None = None
+    # Highest terrain (m MSL) in the extended arrival (-1.5..-6 NM) and
+    # departure/missed-approach (+1..+4 NM) corridors, from hook v7. None when unknown.
+    terrain_arrival_m: float | None = None
+    terrain_departure_m: float | None = None
 
     @property
     def key(self) -> tuple[str, str]:
@@ -225,11 +229,12 @@ def parse_runway_row(encoded: str, *, default_source: str = "DCS_API") -> Runway
     """Parse one hook runway row.
 
     Twelve geometry columns (hook v5), then from hook v6 the threshold wind
-    (north, east m/s) and the highest pattern-area terrain (left, right m MSL).
+    (north, east m/s) and the highest pattern-area terrain (left, right m MSL),
+    then from hook v7 arrival and departure corridor terrain (m MSL).
     """
 
     values = [unquote(value) for value in encoded.split(",")]
-    if len(values) not in (12, 14, 16):
+    if len(values) not in (12, 14, 16, 18):
         return None
     (
         airbase,
@@ -252,15 +257,29 @@ def parse_runway_row(encoded: str, *, default_source: str = "DCS_API") -> Runway
     if any(value is None for value in required):
         return None
     heading, width, usable, north, elevation, east = required
-    assert heading is not None
+    if (
+        heading is None
+        or width is None
+        or usable is None
+        or north is None
+        or elevation is None
+        or east is None
+    ):
+        return None
     wind_north = wind_east = None
     if len(values) >= 14:
         wind_north, wind_east = _optional_number(values[12]), _optional_number(values[13])
         if wind_north is None or wind_east is None:
             wind_north = wind_east = None
     terrain_left = terrain_right = None
-    if len(values) == 16:
+    if len(values) >= 16:
         terrain_left, terrain_right = _optional_number(values[14]), _optional_number(values[15])
+    terrain_arrival = terrain_departure = None
+    if len(values) >= 18:
+        terrain_arrival, terrain_departure = (
+            _optional_number(values[16]),
+            _optional_number(values[17]),
+        )
     try:
         runway = Runway(
             airbase=airbase or "Unknown",
@@ -284,6 +303,8 @@ def parse_runway_row(encoded: str, *, default_source: str = "DCS_API") -> Runway
         wind_east_mps=wind_east,
         terrain_left_m=terrain_left,
         terrain_right_m=terrain_right,
+        terrain_arrival_m=terrain_arrival,
+        terrain_departure_m=terrain_departure,
     )
 
 

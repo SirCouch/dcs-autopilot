@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .models import AxisCommand, Telemetry, Vec3, clamp
+from .models import AxisCommand, StoreItem, Telemetry, Vec3, clamp
 from .refueling import RefuelingObservation, TankerState, add, cross, norm, scale, sub
 from .refueling_control import RefuelingConfig, RefuelingController
 
@@ -66,10 +66,21 @@ class RefuelingPlant:
     boom_capture_radius_m: float = 1.0
     boom_capture_speed_mps: float = 0.4
     boom_limit_m: float = 3.5
+    # Optional crosswind, racetrack-orbit, and weight-and-balance stress options.
+    orbit_profile: str = "single"
+    mass_kg: float = 13_600.0
+    fuel_mass_effect: bool = False
+    cg_pitch_trim_bias: float = 0.0
+    asymmetric_roll_trim_bias: float = 0.0
+    emit_wind_sensor: bool = False
+    dcs_inertial_tas: bool = False
+    emit_load_sensor: bool = False
 
     def __post_init__(self) -> None:
         if self.pitch_model not in {"acceleration", "rate"}:
             raise ValueError("unknown pitch response model")
+        if self.orbit_profile not in {"single", "racetrack"}:
+            raise ValueError("unknown tanker orbit profile")
         bounds = (
             (self.pitch_rate_gain_dps, 2, 30),
             (self.negative_pitch_effectiveness, .2, 1.5),
@@ -78,6 +89,9 @@ class RefuelingPlant:
             (self.tanker_speed_mps, 100, 250), (self.ias_ratio, .5, 1),
             (self.boom_capture_radius_m, .2, 4), (self.boom_capture_speed_mps, .1, 1.5),
             (self.boom_limit_m, 1, 6),
+            (self.mass_kg, 9_500.0, 19_500.0),
+            (self.cg_pitch_trim_bias, -0.08, 0.08),
+            (self.asymmetric_roll_trim_bias, -0.08, 0.08),
         )
         if any(isinstance(value, bool) or not math.isfinite(value) or not low <= value <= high
                for value, low, high in bounds):
@@ -154,6 +168,11 @@ class RefuelingPlant:
             self.tanker_omega,
         )
 
+    def current_mass_kg(self) -> float:
+        if not self.fuel_mass_effect:
+            return self.mass_kg
+        return clamp(self.mass_kg + max(0.0, self.fuel - 0.60) * 3_249.0, 9_500.0, 19_500.0)
+
     def telemetry(self, sequence: int) -> Telemetry:
         velocity = add(
             Vec3(
@@ -163,6 +182,20 @@ class RefuelingPlant:
             ),
             self.wind,
         )
+        # In DCS export v3, LoGetTrueAirSpeed reports inertial speed |velocity|
+        # while LoGetVectorWindVelocity supplies wind_mps directly.
+        tas_value = norm(velocity) if self.dcs_inertial_tas else self.speed
+        wind_value = self.wind if (self.emit_wind_sensor or self.dcs_inertial_tas) else None
+        fuel_internal = None
+        stores = None
+        if self.emit_load_sensor:
+            fuel_internal = self.fuel
+            extra_mass = max(0.0, self.mass_kg - (9_026.0 + 0.60 * 3_249.0))
+            tank_count = int(round(extra_mass / 250.0))
+            if tank_count > 0:
+                stores = (StoreItem(station=4, name="UNKNOWN_LOAD", count=tank_count),)
+            else:
+                stores = ()
         return Telemetry(
             sequence,
             self.time,
@@ -175,7 +208,7 @@ class RefuelingPlant:
                        else math.atan2(self.vertical_speed, self.speed) + math.radians(2)),
             bank_rad=self.bank,
             ias_mps=self.speed * self.ias_ratio,
-            tas_mps=self.speed,
+            tas_mps=tas_value,
             vertical_speed_mps=velocity.y,
             aoa_rad=(self.pitch_angle-math.atan2(self.vertical_speed, self.speed)
                      if self.pitch_model == "rate" else math.radians(2)),
@@ -184,6 +217,9 @@ class RefuelingPlant:
             gear_nose=0,
             gear_left=0,
             gear_right=0,
+            fuel_internal=fuel_internal,
+            wind_mps=wind_value,
+            stores=stores,
         )
 
     def observation(self, sequence: int, *, clearance: str = "cleared") -> RefuelingObservation:
@@ -213,18 +249,26 @@ class RefuelingPlant:
         fuel_flow: bool = True,
     ) -> None:
         # Receiver actuator and inertial dynamics are independent of the controller.
+        mass_ratio = self.current_mass_kg() / 13_600.0 if self.fuel_mass_effect else 1.0
+        inertia_scale = 1.0 / mass_ratio
+        weight_trim_drag = 0.04 * (mass_ratio - 1.0) if self.fuel_mass_effect else 0.0
+        effective_roll_cmd = command.roll + self.asymmetric_roll_trim_bias
+        effective_pitch_cmd = command.pitch + self.cg_pitch_trim_bias
         self.roll_rate += (
-            (command.roll * math.radians(70) * self.roll_effectiveness - self.roll_rate)
+            (effective_roll_cmd * math.radians(70) * self.roll_effectiveness * inertia_scale
+             - self.roll_rate)
             * dt / self.roll_response_s
         )
         self.bank += self.roll_rate * dt
         self.max_bank = max(self.max_bank, abs(math.degrees(self.bank)))
         self.heading += 9.80665 * math.tan(self.bank) / self.speed * dt
         requested_vertical_acceleration = (
-            command.pitch * 18 * self.pitch_effectiveness - 0.04 * self.vertical_speed
+            effective_pitch_cmd * 18 * self.pitch_effectiveness * inertia_scale
+            - 0.04 * self.vertical_speed
         )
         requested_forward_acceleration = (
-            18 * self.thrust_effectiveness * (command.throttle - 0.60 - self.trim_bias)
+            18 * self.thrust_effectiveness * inertia_scale
+            * (command.throttle - 0.60 - self.trim_bias - weight_trim_drag)
             - 0.01 * (self.speed - self.tanker_speed_mps)
             - 0.2 * abs(self.bank)
         )
@@ -236,14 +280,19 @@ class RefuelingPlant:
             # stops rotation, not climb. The flight path follows with inertia.
             # Deadband and unequal push/pull authority expose assumptions the
             # acceleration plant cannot. No controller target enters this law.
-            stick = math.copysign(max(0, abs(command.pitch)-self.pitch_deadband), command.pitch)
+            stick = math.copysign(
+                max(0, abs(effective_pitch_cmd) - self.pitch_deadband),
+                effective_pitch_cmd,
+            )
             effectiveness = self.negative_pitch_effectiveness if stick < 0 else 1.0
             requested_rate = math.radians(self.pitch_rate_gain_dps) * stick \
-                * effectiveness * self.pitch_effectiveness
+                * effectiveness * self.pitch_effectiveness * inertia_scale
             self.pitch_rate += (requested_rate-self.pitch_rate) * (
                 1 if self.pitch_response_s == 0 else 1-math.exp(-dt/self.pitch_response_s))
             self.pitch_angle += self.pitch_rate * dt
-            equilibrium_alpha = math.radians(self.trim_alpha_deg) / max(.5, math.cos(self.bank))
+            equilibrium_alpha = (
+                math.radians(self.trim_alpha_deg) * mass_ratio / max(.5, math.cos(self.bank))
+            )
             equilibrium_vs = self.speed * math.tan(self.pitch_angle-equilibrium_alpha)
             self.vertical_acceleration = (equilibrium_vs-self.vertical_speed) \
                 / self.flight_path_response_s
@@ -256,8 +305,16 @@ class RefuelingPlant:
         self.vertical_speed += self.vertical_acceleration * dt
         self.speed += self.forward_acceleration * dt
         self.position = add(self.position, scale(self.telemetry(0).velocity_mps, dt))
-        # A gentle roll into a sustained orbit, beginning after contact acquisition.
-        requested_bank = math.radians(self.turn_bank_deg if self.time > 85 else 0)
+        # Orbit turn schedule: single sustained orbit or racetrack roll-in/hold/roll-out/reverse.
+        if self.orbit_profile == "racetrack":
+            if 55.0 < self.time <= 105.0:
+                requested_bank = math.radians(self.turn_bank_deg)
+            elif 130.0 < self.time <= 180.0:
+                requested_bank = math.radians(-self.turn_bank_deg)
+            else:
+                requested_bank = 0.0
+        else:
+            requested_bank = math.radians(self.turn_bank_deg if self.time > 85 else 0)
         roll_delta = clamp(
             requested_bank - self.tanker_bank, -math.radians(self.tanker_roll_rate_dps) * dt,
             math.radians(self.tanker_roll_rate_dps) * dt,
@@ -332,10 +389,20 @@ def run_scenario(
     boom_capture_radius_m: float = 1.0,
     boom_capture_speed_mps: float = 0.4,
     command_delay_s: float = 0.0,
+    crosswind_mps: float = 0.0,
+    orbit_profile: str = "single",
+    mass_kg: float = 13_600.0,
+    fuel_mass_effect: bool = False,
+    cg_pitch_trim_bias: float = 0.0,
+    asymmetric_roll_trim_bias: float = 0.0,
+    emit_wind_sensor: bool = False,
+    dcs_inertial_tas: bool = False,
+    emit_load_sensor: bool = False,
 ) -> dict:
     for value in (duration_s, initial_forward_offset_m, initial_vertical_offset_m,
                   pitch_effectiveness, thrust_effectiveness, roll_response_s, fuel_noise_fraction,
-                  tanker_roll_rate_dps, roll_effectiveness, pitch_response_s, thrust_response_s):
+                  tanker_roll_rate_dps, roll_effectiveness, pitch_response_s, thrust_response_s,
+                  crosswind_mps, mass_kg, cg_pitch_trim_bias, asymmetric_roll_trim_bias):
         if not math.isfinite(value):
             raise ValueError("scenario parameters must be finite")
     if (not 0 < duration_s <= 600 or not .5 <= pitch_effectiveness <= 1.5
@@ -351,14 +418,20 @@ def run_scenario(
     if (len(boom_contact_m) != 3 or not all(math.isfinite(v) for v in boom_contact_m)
             or not math.isfinite(clearance_delay_s) or not 0 <= clearance_delay_s <= 60):
         raise ValueError("invalid boom contact point or clearance delay")
+    heading_rad = math.radians(heading_deg)
+    wind_vec = Vec3(
+        wind_mps + crosswind_mps * math.sin(heading_rad),
+        0.0,
+        -wind_mps * 0.7 - crosswind_mps * math.cos(heading_rad),
+    )
     plant = RefuelingPlant(
-        heading=math.radians(heading_deg),
+        heading=heading_rad,
         altitude=altitude_m,
         north=-230_000,
         east=610_000,
         turn_bank_deg=turn_bank_deg,
         tanker_roll_rate_dps=tanker_roll_rate_dps,
-        wind=Vec3(wind_mps, 0, -wind_mps * 0.7),
+        wind=wind_vec,
         initial_lateral_m=initial_lateral_m,
         trim_bias=trim_bias,
         initial_forward_offset_m=initial_forward_offset_m,
@@ -375,6 +448,14 @@ def run_scenario(
         tanker_speed_mps=tanker_speed_mps, ias_ratio=ias_ratio,
         boom_contact_m=Vec3(*boom_contact_m), boom_capture_radius_m=boom_capture_radius_m,
         boom_capture_speed_mps=boom_capture_speed_mps,
+        orbit_profile=orbit_profile,
+        mass_kg=mass_kg,
+        fuel_mass_effect=fuel_mass_effect,
+        cg_pitch_trim_bias=cg_pitch_trim_bias,
+        asymmetric_roll_trim_bias=asymmetric_roll_trim_bias,
+        emit_wind_sensor=emit_wind_sensor,
+        dcs_inertial_tas=dcs_inertial_tas,
+        emit_load_sensor=emit_load_sensor,
     )
     controller = RefuelingController(config)
     # Live control acts on paired data 50-150 ms old and DCS applies it on the

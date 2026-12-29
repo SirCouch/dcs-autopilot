@@ -315,4 +315,27 @@ _, packet = send("status")
 has(packet, "reset_state", "failed")
 has(packet, "error", "native DCS restart request failed")
 
+-- Offline slot switching selects the F-16 slot, spawns across frames, and hides all flight dialogs.
+local coalitionVisible = true
+package.loaded.ChoiceOfCoalitionDialog = {
+    getVisible = function() return coalitionVisible end,
+    hide = function() coalitionVisible = false end,
+}
+roleVisible = true
+briefingVisible = true
+ownship, selectedUnit = nil, ""
+local beforeSlotSelections, beforeSlotSpawns = selections, spawns
+ticket = send("status")
+_, packet = send("slot", ticket .. "|7")
+has(packet, "ok", "1")
+assert(not coalitionVisible and not roleVisible, "slot must dismiss open coalition and role dialogs")
+assert(selections == beforeSlotSelections + 1, "slot must call DCS.setPlayerUnit")
+callbacks.onSimulationFrame()
+assert(spawns == beforeSlotSpawns + 1, "slot must call DCS.spawnPlayer on next frame after selection")
+assert(not briefingVisible, "slot must dismiss BriefingDialog when spawning")
+briefingVisible = true
+ownship = { Name = "F-16C_50" }
+for _ = 1, 16 do callbacks.onSimulationFrame() end
+assert(not briefingVisible, "slot switch must dismiss late-appearing BriefingDialog after spawn")
+
 print("PASS practice hook: localhost, read-only status, expiring one-use tickets, offline lifecycle")

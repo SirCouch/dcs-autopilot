@@ -151,6 +151,7 @@ class RefuelingFlightTrialTests(unittest.TestCase):
             session.prepare_refueling_profile.assert_called_once_with(
                 "test", str(Path(directory)/"dcs.log"), precontact_only=False,
                 maximum_duration_s=180, max_tanker_angular_rate_rps=.035,
+                max_tanker_roll_rate_rps=None,
                 radio_mission=str((Path(directory)/"fixture.miz").resolve()),
                 contact_m=Vec3(-25, -8, 0), target_fuel_gain=None,
                 target_fuel_fraction=None, throttle_trim=None)

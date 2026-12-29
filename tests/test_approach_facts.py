@@ -127,6 +127,43 @@ class FactsTests(unittest.TestCase):
         self.assertEqual(alignment["heading_error_deg"], 20)
         self.assertEqual(alignment["track_error_deg"], -3)
         self.assertEqual(alignment["heading_margin_deg"], 5)
+        self.assertEqual(alignment["track_margin_deg"], 22)
+        self.assertEqual(alignment["active_heading_margin_deg"], 22)
+        self.assertEqual(alignment["active_alignment_angle_source"], "ground_track")
+
+    def test_crosswind_crab_on_final_matches_controller_policy_without_false_warning(self) -> None:
+        rows = history()
+        for sample in rows:
+            sample["telemetry"]["heading_deg"] = 28
+            sample["relative"]["motion"]["runway_track_error_deg"] = -2
+        facts = build_facts(rows)
+        self.assertEqual(facts["alignment"]["heading_margin_deg"], -3)
+        self.assertEqual(facts["alignment"]["active_heading_margin_deg"], 23)
+        self.assertTrue(facts["alignment"]["inside_current_limit"])
+        self.assertEqual(rules_decision(facts)["status"], "MONITOR")
+
+    def test_turn_band_uses_predicted_rollout_lateral_margin_when_provided(self) -> None:
+        rows = history()
+        for sample in rows:
+            sample["stage"] = "FINAL_TURN"
+            sample["advisory_context"]["trainer_phase"] = "FINAL_TURN"
+            sample["relative"]["lateral_nm"] = 287.0 / 1852.0
+            sample["advisory_context"]["predicted_rollout_lateral_m"] = 90.0
+        facts = build_facts(rows)
+        self.assertLess(facts["alignment"]["lateral_margin_widths"], 0)
+        self.assertAlmostEqual(facts["alignment"]["active_lateral_margin_widths"], 2.0)
+        self.assertEqual(facts["alignment"]["active_lateral_source"], "predicted_rollout")
+        self.assertTrue(facts["alignment"]["inside_current_limit"])
+        self.assertEqual(rules_decision(facts)["status"], "MONITOR")
+
+    def test_legacy_v1_policy_version_is_rejected_after_v2_policy_bump(self) -> None:
+        rows = history()
+        for sample in rows:
+            sample["advisory_context"]["policy_version"] = "f16-stabilized-final-v1"
+        facts = build_facts(rows)
+        self.assertFalse(facts["quality"]["eligible"])
+        self.assertIn("unsupported_policy_version", facts["quality"]["reasons"])
+        self.assertEqual(rules_decision(facts)["status"], "UNAVAILABLE")
 
     def test_circular_heading_does_not_create_a_358_degree_trend(self) -> None:
         rows = history()
@@ -287,14 +324,16 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(result["status"], "WARN_ENERGY")
         self.assertEqual(result["flags"], ["WARN_ENERGY"])
 
-    def test_rules_concern_survives_model_reassurance_as_review(self) -> None:
+    def test_rules_warning_is_never_downgraded_to_review_by_model_reassurance(self) -> None:
         rows = history()
         for sample in rows:
             sample["telemetry"]["airspeed_kts"] = 195
         facts = build_facts(rows)
         self.assertEqual(rules_decision(facts)["status"], "WARN_ENERGY")
         result = compose_decision(facts, diagnostics())
-        self.assertEqual(result["status"], "REVIEW")
+        self.assertEqual(result["status"], "WARN_ENERGY")
+        self.assertTrue(result["review_required"])
+        self.assertIn("energy.conflicts_with_rules", result["reasons"])
         self.assertIn("WARN_ENERGY", result["flags"])
 
     def test_policy_is_explicit_frozen_and_rejects_unvalidated_promotion(self) -> None:

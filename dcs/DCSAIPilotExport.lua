@@ -1,5 +1,7 @@
--- DCSAIPilotExport v3
--- Ownship telemetry and guarded localhost-only axis-command bridge.
+-- DCSAIPilotExport v5
+-- Ownship telemetry (including engine/cockpit ground state) and guarded
+-- localhost-only axis + allowlisted non-combat cockpit-action bridge, plus
+-- opt-in closed-test 93rd IQT/MQT F-16C combat avionics bridge (DCSAI/5).
 
 DCSAIPilotExport = DCSAIPilotExport or {}
 local Bridge = DCSAIPilotExport
@@ -25,6 +27,10 @@ Bridge.lastSend_t = -1000
 Bridge.lastHeartbeat_t = -1000
 Bridge.payloadPeriod_s = 1.0
 Bridge.lastPayload_t = -1000
+Bridge.avionicsPeriod_s = 0.25
+Bridge.lastAvionics_t = -1000
+Bridge.iqtCombatEnabled = false
+Bridge.iqtCombatAuthority = false
 Bridge.telemetryUdp = nil
 Bridge.commandUdp = nil
 Bridge.command = nil
@@ -36,6 +42,8 @@ Bridge.lastGearDesired = nil
 Bridge.gearToggleIssued = false
 Bridge.wheelBrakeApplied = false
 Bridge.refuelingDisconnectApplied = false
+Bridge.lastCockpitActionKey = nil
+Bridge.cockpitActionApplied = false
 -- Refueling (DCSAI/3) authority needs a different release than landing (V2):
 -- a latched disarm must not leave the receiver attached to the boom or
 -- holding closing thrust. Must match Python REFUELING_RELEASE_THROTTLE_*.
@@ -215,6 +223,112 @@ local function payloadJson(modelTime)
     return "[" .. table.concat(items, ",") .. "]"
 end
 
+-- Compact 4 Hz F-16C avionics & MFD/DED/HUD indication summary, emitted ONLY
+-- when the local closed-test IQT combat bridge is explicitly opted in.
+local function compactIndication(index, maxLen, skipHudNoise)
+    if type(list_indication) ~= "function" then
+        return nil
+    end
+    local raw = callValue(function() return list_indication(index) end)
+    if type(raw) ~= "string" or raw == "" then
+        return ""
+    end
+    local pairsOut = {}
+    local key = nil
+    for line in string.gmatch(raw .. "\n", "([^\r\n]*)\r?\n") do
+        if string.sub(line, 1, 5) == "-----" then
+            key = nil
+        elseif line == "" or line == "}" or string.sub(line, 1, 12) == "children are" then
+            key = nil
+        elseif key == nil then
+            key = line
+        else
+            local skip = false
+            if skipHudNoise then
+                local prefix = string.sub(key, 1, 14)
+                if prefix == "PL_pitch_line_"
+                    or string.sub(key, 1, 16) == "HUD_VelScaleNume"
+                    or string.sub(key, 1, 16) == "HUD_AltScaleNume"
+                    or string.sub(key, 1, 16) == "HUD_HdgScaleNume"
+                then
+                    skip = true
+                end
+            end
+            if not skip then
+                local cleanVal = string.gsub(line, "|", "/")
+                pairsOut[#pairsOut + 1] = string.gsub(key, "|", "/") .. "=" .. cleanVal
+            end
+            key = nil
+        end
+    end
+    local joined = table.concat(pairsOut, "|")
+    if #joined > maxLen then
+        joined = string.sub(joined, 1, maxLen)
+    end
+    return joined
+end
+
+local function rwrSummary()
+    if type(LoGetTWSInfo) ~= "function" then
+        return nil
+    end
+    local tws = callValue(LoGetTWSInfo)
+    if type(tws) ~= "table" or type(tws.Emitters) ~= "table" then
+        return ""
+    end
+    local items = {}
+    for _, em in pairs(tws.Emitters) do
+        if type(em) == "table" then
+            local name = "?"
+            if type(em.Type) == "table" and type(LoGetNameByType) == "function" then
+                name = callValue(function()
+                    return LoGetNameByType(em.Type.level1, em.Type.level2, em.Type.level3, em.Type.level4)
+                end) or "?"
+            end
+            local az = finite(em.Azimuth) and math.floor(math.deg(em.Azimuth) + 0.5) or 0
+            local pwr = finite(em.Power) and string.format("%.2f", em.Power) or "0"
+            items[#items + 1] = tostring(name) .. "@" .. tostring(az) .. ":" .. pwr
+            if #items >= 8 then
+                break
+            end
+        end
+    end
+    return table.concat(items, "|")
+end
+
+local function avionicsJson(modelTime, selfData, panelArg)
+    if not Bridge.iqtCombatEnabled or selfData.Name ~= "F-16C_50" then
+        return nil
+    end
+    if modelTime >= Bridge.lastAvionics_t
+        and modelTime - Bridge.lastAvionics_t < Bridge.avionicsPeriod_s
+    then
+        return nil
+    end
+    Bridge.lastAvionics_t = modelTime
+    local hud = compactIndication(1, 1200, true)
+    local lmfd = compactIndication(4, 1500, false)
+    local rmfd = compactIndication(5, 1500, false)
+    local ded = compactIndication(6, 900, false)
+    local rwr = rwrSummary()
+    return table.concat({
+        '{"master_arm":', jsonNumber(panelArg(105)),
+        ',"laser_arm":', jsonNumber(panelArg(103)),
+        ',"left_hdpt":', jsonNumber(panelArg(670)),
+        ',"right_hdpt":', jsonNumber(panelArg(671)),
+        ',"fcr_pwr":', jsonNumber(panelArg(672)),
+        ',"rwr_pwr":', jsonNumber(panelArg(401)),
+        ',"cmds_mode":', jsonNumber(panelArg(378)),
+        ',"hmcs_int":', jsonNumber(panelArg(392)),
+        ',"st_sta":', jsonNumber(panelArg(716)),
+        ',"hud":', hud and jsonString(hud) or "null",
+        ',"lmfd":', lmfd and jsonString(lmfd) or "null",
+        ',"rmfd":', rmfd and jsonString(rmfd) or "null",
+        ',"ded":', ded and jsonString(ded) or "null",
+        ',"rwr":', rwr and jsonString(rwr) or "null", '}',
+    })
+end
+
 local function controlAckJson()
     local release = ',"refueling_release":'
         .. (Bridge.refuelingRelease and jsonString(Bridge.refuelingRelease) or "null")
@@ -248,6 +362,7 @@ local function controlAckJson()
         ',"gear_down":', gearJson,
         ',"wheel_brake":', applied.wheelBrake and "true" or "false",
         ',"refueling_disconnect_applied":', Bridge.refuelingDisconnectApplied and "true" or "false",
+        ',"cockpit_action_applied":', Bridge.cockpitActionApplied and "true" or "false",
         release, '}'
     })
 end
@@ -358,9 +473,43 @@ local function collectAndSend()
     local sideslip = callValue(LoGetAngleOfSideSlip)
     local mech = callValue(LoGetMechInfo)
     local payload = payloadJson(modelTime)
+    local panel = (selfData.Name == "F-16C_50" and type(GetDevice) == "function")
+        and callValue(function() return GetDevice(0) end) or nil
+    local function panelArg(id)
+        if not panel then return nil end
+        local val = callValue(function() return panel:get_argument_value(id) end)
+        return finite(val) and val or nil
+    end
+    local avionics = avionicsJson(modelTime, selfData, panelArg)
+    local rpmTable = fieldOf(engine, "RPM")
+    local tempTable = fieldOf(engine, "Temperature")
+    local rpmPct = fieldOf(rpmTable, "left") or fieldOf(rpmTable, "right")
+    local ftitC = fieldOf(tempTable, "left") or fieldOf(tempTable, "right")
+    local oilArg = panelArg(93)
+    local oilPct = oilArg ~= nil and (oilArg * 100.0) or nil
+    local cockpitJson = "null"
+    if panel then
+        cockpitJson = table.concat({
+            '{"main_pwr":', jsonNumber(panelArg(510)),
+            ',"jfs_run":', jsonNumber(panelArg(446)),
+            ',"canopy_pos":', jsonNumber(panelArg(7)),
+            ',"canopy_warn":', jsonNumber(panelArg(134)),
+            ',"canopy_lock":', jsonNumber(panelArg(607)),
+            ',"nws_engaged":', jsonNumber(panelArg(114)),
+            ',"parking_brake":', jsonNumber(panelArg(357)),
+            ',"ins_mode":', jsonNumber(panelArg(719)),
+            ',"ejection_armed":', jsonNumber(panelArg(785)),
+            ',"engine_warn":', jsonNumber(panelArg(127)),
+            ',"hyd_oil_warn":', jsonNumber(panelArg(129)),
+            ',"flcs_fault":', jsonNumber(panelArg(630)),
+            ',"throttle_pos":', jsonNumber(panelArg(755)),
+            ',"air_refuel_door":', jsonNumber(panelArg(555)),
+            ',"rdy_lamp":', jsonNumber(panelArg(113)), '}',
+        })
+    end
 
     sendPacket(table.concat({
-        '{"source":"DCSAIPilot","kind":"telemetry","version":3',
+        '{"source":"DCSAIPilot","kind":"telemetry","version":4',
         ',"sequence":', tostring(Bridge.sequence),
         ',"model_time":', jsonNumber(modelTime),
         ',"aircraft":', jsonString(selfData.Name),
@@ -382,6 +531,10 @@ local function collectAndSend()
         ',"left":', jsonNumber(gearLeft), '}',
         ',"fuel_kg":{"internal":', jsonNumber(fieldOf(engine, "fuel_internal")),
         ',"external":', jsonNumber(fieldOf(engine, "fuel_external")), '}',
+        ',"engine":{"rpm_pct":', jsonNumber(rpmPct),
+        ',"ftit_c":', jsonNumber(ftitC),
+        ',"oil_pct":', jsonNumber(oilPct), '}',
+        ',"cockpit":', cockpitJson,
         ',"wind_mps":', vectorJson(wind),
         ',"pressure_mmhg":', jsonNumber(pressure),
         ',"sideslip_raw":', jsonNumber(sideslip),
@@ -390,21 +543,123 @@ local function collectAndSend()
         ',"speedbrakes":', jsonNumber(fieldOf(fieldOf(mech, "speedbrakes"), "value")),
         ',"wheelbrakes":', jsonNumber(fieldOf(fieldOf(mech, "wheelbrakes"), "value")), '}',
         payload and (',"payload":' .. payload) or '',
+        avionics and (',"avionics":' .. avionics) or '',
         ',"refueling_disconnect_supported":',
             selfData.Name == "F-16C_50" and type(GetDevice) == "function" and "true" or "false",
         ',"control_ack":', controlAckJson(), '}',
     }))
 end
 
+-- Hardcoded non-combat F-16C cockpit-action allowlist for DCSAI/4.
+-- Structurally excludes Master Arm, SMS, FCR, TGP, HARM, Maverick, HTS, ECM,
+-- CMDS, and HOTAS trigger/weapon/CMS switches. Value is "ground" (requires
+-- ground state: agl <= 15 m and gs <= 35 m/s) or "any" (NWS/lights/air-refuel).
+local ALLOWED_COCKPIT_ACTIONS = {
+    [2]  = { -- CONTROL_INTERFACE
+        [3001]="ground", [3002]="ground", [3003]="ground", [3004]="ground",
+        [3005]="ground", [3006]="ground", [3007]="ground", [3008]="ground",
+        [3009]="ground", [3011]="ground", [3016]="ground", [3037]="ground",
+    },
+    [3]  = { [3001]="ground", [3003]="ground", [3006]="any" }, -- ELEC_INTERFACE
+    [4]  = { -- FUEL_INTERFACE
+        [3001]="ground", [3002]="ground", [3003]="any", [3004]="ground",
+        [3005]="ground", [3007]="ground", [3008]="any",
+    },
+    [6]  = { -- ENGINE_INTERFACE
+        [3001]="ground", [3002]="ground", [3003]="ground", [3004]="any",
+        [3005]="ground", [3006]="ground", [3007]="ground", [3008]="ground",
+        [3011]="ground",
+    },
+    [7]  = { -- GEAR_INTERFACE
+        [3001]="any", [3003]="ground", [3004]="ground", [3005]="ground",
+        [3006]="ground", [3008]="ground",
+    },
+    [8]  = { [3001]="ground", [3002]="ground", [3003]="ground" }, -- OXYGEN_INTERFACE
+    [10] = { [3002]="ground", [3003]="ground", [3004]="ground", [3005]="ground", [3009]="ground" }, -- CPT_MECH
+    [11] = { [3006]="any", [3008]="any" }, -- EXTLIGHTS_SYSTEM
+    [13] = { [3001]="ground", [3002]="ground", [3003]="ground" }, -- ECS_INTERFACE
+    [14] = { [3001]="ground" }, -- INS
+    [15] = { [3001]="ground" }, -- RALT
+    [16] = { [3001]="any", [3023]="ground", [3031]="any" }, -- HOTAS: NWS, Throttle Cutoff Release, Speedbrake ONLY
+    [17] = { [3001]="ground", [3016]="ground", [3022]="ground", [3035]="ground" }, -- UFC startup/INS/HUD sym ONLY
+    [19] = { [3001]="ground", [3014]="ground" }, -- MMC: MmcPwr & MFD ONLY (never MasterArm=3002/Jett=3003)
+    [35] = { [3001]="ground", [3002]="ground" }, -- IFF_CONTROL_PANEL: CNI & MasterKnob ONLY
+    [37] = { [3008]="ground" }, -- UHF_CONTROL_PANEL: FunctionKnob
+    [39] = { [3002]="ground", [3004]="ground" }, -- INTERCOM: COM1/COM2 Mode
+    [41] = { [3001]="ground" }, -- MIDS: PwrSw
+    [47] = { [3002]="ground", [3003]="ground" }, -- SAI: cage & reference
+    [59] = { [3001]="ground" }, -- GPS: PwrSw
+    [60] = { [3001]="ground" }, -- IDM: PwrSw
+}
+
+-- Closed-test-only F-16C combat avionics allowlist for DCSAI/5 (93rd IQT/MQT
+-- offline testing per AGENTS.md). Rejected unless Bridge.iqtCombatEnabled.
+local ALLOWED_IQT_COMBAT_DEVICES = {
+    [16] = { min = 3001, max = 3047 }, -- HOTAS (NWS/Step, DMS, TMS, CMS, FOV, Trigger, WpnRel, Uncage, Dogfight/MRM, AntElev, Cursor)
+    [17] = { min = 3001, max = 3038 }, -- UFC / ICP (digits, T-ILS, STPT, AA, AG, ENTR, RCL, DED inc/dec, DCS)
+    [19] = { min = 3001, max = 3014 }, -- MMC (MmcPwr, MasterArm, MFD)
+    [22] = { min = 3001, max = 3004 }, -- SMS (StSta, LeftHDPT, RightHDPT, LaserSw)
+    [24] = { min = 3001, max = 3028 }, -- MFD_LEFT (OSB 1..20 + rockers)
+    [25] = { min = 3001, max = 3028 }, -- MFD_RIGHT (OSB 1..20 + rockers)
+    [30] = { min = 3001, max = 3001 }, -- HMCS (IntKnob)
+    [31] = { min = 3001, max = 3001 }, -- FCR (PwrSw)
+    [32] = { min = 3001, max = 3011 }, -- CMDS (RwrSrc, JmrSrc, ChExp, FlExp, Prgm, Mode, DispBtn)
+    [33] = { min = 3001, max = 3012 }, -- RWR (Power, Search, ActPwr, Handoff, Mode, TgtSep)
+    [56] = { min = 3001, max = 3010 }, -- TACAN_CTRL_PANEL
+}
+
+local function iqtCombatActionAllowed(devId, cmdId)
+    local devSpec = ALLOWED_IQT_COMBAT_DEVICES[devId]
+    if devSpec and cmdId >= devSpec.min and cmdId <= devSpec.max then
+        return true
+    end
+    local baseDev = ALLOWED_COCKPIT_ACTIONS[devId]
+    return baseDev ~= nil and baseDev[cmdId] ~= nil
+end
+
+local function releaseIqtCombatControls()
+    if type(GetDevice) ~= "function" then
+        return
+    end
+    local hotas = callValue(function() return GetDevice(16) end)
+    if hotas and type(hotas.performClickableAction) == "function" then
+        for _, cmd in ipairs({3020, 3021, 3022, 3035, 3036, 3037, 3038}) do
+            pcall(function() hotas:performClickableAction(cmd, 0.0) end)
+        end
+    end
+    local mmc = callValue(function() return GetDevice(19) end)
+    if mmc and type(mmc.performClickableAction) == "function" then
+        pcall(function() mmc:performClickableAction(3002, 0.0) end) -- Master Arm OFF
+    end
+    local sms = callValue(function() return GetDevice(22) end)
+    if sms and type(sms.performClickableAction) == "function" then
+        pcall(function() sms:performClickableAction(3004, 0.0) end) -- Laser Arm OFF
+    end
+end
+
 local numberPattern = "([%+%-]?[%d%.eE]+)"
 local function parseCommand(packet)
     local refuelingDisconnect = false
     local isRefueling = string.sub(packet, 1, 8) == "DCSAI/3|"
+    local isCockpit = string.sub(packet, 1, 8) == "DCSAI/4|"
+    local isIqtCombat = string.sub(packet, 1, 8) == "DCSAI/5|"
+    local cockpitDevice, cockpitCmd, cockpitVal = 0, 0, 0.0
     if isRefueling then
         local base, intent = string.match(packet, "^(DCSAI/3|.+)|([01])$")
         if not base then return nil end
         packet = "DCSAI/2|" .. string.sub(base, 9)
         refuelingDisconnect = intent == "1"
+    elseif isCockpit or isIqtCombat then
+        local prefix = isIqtCombat and "DCSAI/5" or "DCSAI/4"
+        local base, dev, cmd, val = string.match(
+            packet, "^(" .. prefix .. "|.+)|(%d+)|(%d+)|" .. numberPattern .. "$"
+        )
+        if not base then return nil end
+        cockpitDevice, cockpitCmd, cockpitVal = tonumber(dev), tonumber(cmd), tonumber(val)
+        if not finite(cockpitDevice) or not finite(cockpitCmd) or not finite(cockpitVal) then
+            return nil
+        end
+        packet = "DCSAI/2|" .. string.sub(base, 9)
     end
     local pattern = "^DCSAI/2|([0-9a-f]+)|(%d+)|" .. numberPattern
         .. "|([01])|" .. numberPattern .. "|" .. numberPattern
@@ -427,6 +682,10 @@ local function parseCommand(packet)
         wheelBrake = wheelBrake == "1",
         refuelingDisconnect = refuelingDisconnect,
         refueling = isRefueling,
+        iqtCombat = isIqtCombat,
+        cockpitDevice = cockpitDevice,
+        cockpitCmd = cockpitCmd,
+        cockpitVal = cockpitVal,
     }
     for _, key in ipairs({"sequence", "expires", "pitch", "roll", "rudder", "throttle", "gear"}) do
         local value = command[key]
@@ -467,6 +726,8 @@ local function receiveCommands(modelTime)
                     or command.expires - modelTime > Bridge.maxCommandTTL_s + 0.000001
                 then
                     latchDisarm("command expiry outside the permitted lifetime")
+                elseif command.iqtCombat and not Bridge.iqtCombatEnabled then
+                    latchDisarm("IQT combat cockpit bridge is not enabled")
                 elseif Bridge.releasePending then
                     latchDisarm("previous controls could not be released")
                 else
@@ -477,6 +738,7 @@ local function receiveCommands(modelTime)
                     -- Sticky until the next latch: a session switch without a
                     -- disarm must not drop the refueling release obligations.
                     Bridge.refuelingAuthority = Bridge.refuelingAuthority or command.refueling
+                    Bridge.iqtCombatAuthority = Bridge.iqtCombatAuthority or command.iqtCombat
                 end
             end
         end
@@ -555,6 +817,7 @@ latchDisarm = function(reason)
     local hadControl = Bridge.wasApplying or Bridge.releasePending
         or (Bridge.command and Bridge.command.armed) or Bridge.wheelBrakeApplied
     local refueling, throttleApplied = Bridge.refuelingAuthority, Bridge.refuelingThrottleApplied
+    local iqtCombat = Bridge.iqtCombatAuthority
     if Bridge.lastSession then
         Bridge.retiredSessions[Bridge.lastSession] = true
     end
@@ -563,8 +826,11 @@ latchDisarm = function(reason)
     Bridge.lastGearDesired = nil
     Bridge.gearToggleIssued = false
     Bridge.refuelingDisconnectApplied = false
+    Bridge.lastCockpitActionKey = nil
+    Bridge.cockpitActionApplied = false
     Bridge.refuelingAuthority = false
     Bridge.refuelingThrottleApplied = nil
+    Bridge.iqtCombatAuthority = false
     if reason then
         Bridge.faultReason = reason
         Bridge.faultSession = Bridge.lastSession
@@ -573,6 +839,9 @@ latchDisarm = function(reason)
     -- authority that this bridge had acquired (including partial application).
     if hadControl then
         Bridge.releasePending = not releaseAxes()
+        if iqtCombat then
+            runProtected("AI pilot IQT combat release", releaseIqtCombatControls)
+        end
         if refueling then
             runProtected("AI pilot refueling release", function()
                 releaseRefueling(reason, throttleApplied)
@@ -674,6 +943,61 @@ local function applyRefuelingDisconnect(command)
     return ok
 end
 
+local function applyCockpitAction(command)
+    local devId = command.cockpitDevice or 0
+    local cmdId = command.cockpitCmd or 0
+    if devId == 0 and cmdId == 0 then
+        Bridge.cockpitActionApplied = false
+        return true, nil
+    end
+    local scope = nil
+    if command.iqtCombat then
+        if not Bridge.iqtCombatEnabled then
+            return false, "IQT combat cockpit bridge is not enabled"
+        end
+        if not iqtCombatActionAllowed(devId, cmdId) then
+            return false, "disallowed IQT combat cockpit action"
+        end
+        scope = "any"
+    else
+        local allowedDev = ALLOWED_COCKPIT_ACTIONS[devId]
+        scope = allowedDev and allowedDev[cmdId] or nil
+        if not scope then
+            return false, "disallowed cockpit action"
+        end
+    end
+    local own = callValue(LoGetSelfData)
+    if not own or own.Name ~= "F-16C_50" or type(GetDevice) ~= "function" then
+        return false, "F-16 cockpit action interface unavailable"
+    end
+    if scope == "ground" then
+        local agl = callValue(LoGetAltitudeAboveGroundLevel)
+        local vel = callValue(LoGetVectorVelocity)
+        local gs = (type(vel) == "table" and finite(vel.x) and finite(vel.z))
+            and math.sqrt(vel.x * vel.x + vel.z * vel.z) or nil
+        if not finite(agl) or agl > 15.0 or not finite(gs) or gs > 35.0 then
+            return false, "ground cockpit action requested outside ground envelope"
+        end
+    end
+    local key = tostring(command.session) .. ":" .. tostring(command.sequence)
+    if Bridge.lastCockpitActionKey == key then
+        Bridge.cockpitActionApplied = true
+        return true, nil
+    end
+    local dev = callValue(function() return GetDevice(devId) end)
+    if not dev or type(dev.performClickableAction) ~= "function" then
+        return false, "F-16 cockpit device unavailable"
+    end
+    local val = clamp(command.cockpitVal or 0.0, -1.0, 1.0)
+    local ok = pcall(function() dev:performClickableAction(cmdId, val) end)
+    if not ok then
+        return false, "F-16 cockpit action failed"
+    end
+    Bridge.lastCockpitActionKey = key
+    Bridge.cockpitActionApplied = true
+    return true, nil
+end
+
 local function applyCommand()
     local modelTime = callValue(LoGetModelTime)
     if not finite(modelTime) then
@@ -705,6 +1029,11 @@ local function applyCommand()
             latchDisarm("F-16 refueling disconnect requested outside envelope")
             return
         end
+        local cockpitOk, cockpitErr = applyCockpitAction(command)
+        if not cockpitOk then
+            latchDisarm(cockpitErr or "F-16 cockpit action rejected")
+            return
+        end
         Bridge.releasePending = true
         local pitchOk = pcall(LoSetCommand, 2001, clamp(command.pitch, -1, 1) * Bridge.pitchCommandSign)
         local rollOk = pcall(LoSetCommand, 2002, clamp(command.roll, -1, 1) * Bridge.rollCommandSign)
@@ -728,16 +1057,38 @@ local function applyCommand()
     end
 end
 
+local function checkIqtOptIn()
+    if Bridge.iqtCombatEnabled then
+        return true
+    end
+    local lfsOk, lfsMod = pcall(require, "lfs")
+    if lfsOk and lfsMod and type(lfsMod.writedir) == "function" then
+        local okDir, writeDir = pcall(lfsMod.writedir)
+        if okDir and type(writeDir) == "string" then
+            local f = io.open(writeDir .. "Config\\dcs_ai_pilot_iqt_combat.enabled", "r")
+            if f then
+                f:close()
+                Bridge.iqtCombatEnabled = true
+                return true
+            end
+        end
+    end
+    return false
+end
+
 local function startBridge()
     Timing = {}
     Bridge.lastModelTime = nil
     Bridge.lastSend_t = -1000
     Bridge.lastHeartbeat_t = -1000
     Bridge.lastPayload_t = -1000
+    Bridge.lastAvionics_t = -1000
+    checkIqtOptIn()
     ensureSockets()
     writeLog(
         log and log.INFO,
         "bridge started: telemetry 127.0.0.1:34390, commands 127.0.0.1:34391"
+            .. (Bridge.iqtCombatEnabled and " (IQT closed-test combat opt-in active)" or "")
     )
 end
 

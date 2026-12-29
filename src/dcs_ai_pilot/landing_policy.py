@@ -9,10 +9,38 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
-LANDING_POLICY_VERSION = "f16-stabilized-final-v1"
+LANDING_POLICY_VERSION = "f16-stabilized-final-v2"
 APPROACH_PHASES = frozenset({"PERCH", "FINAL_TURN", "FINAL", "SHORT_FINAL"})
 GO_AROUND_GATE_AGL_FT = 500.0
 MISSED_FINAL_LATERAL_LIMIT_WIDTHS = 4.0
+
+
+def effective_alignment_angle_deg(
+    *,
+    phase: str,
+    heading_error_deg: float | None,
+    track_error_deg: float | None,
+) -> tuple[float | None, str]:
+    """Return the signed alignment angle judged by the stabilized gate and its source.
+
+    On FINAL and SHORT_FINAL a crosswind crab is normal flying, so ground track
+    is judged whenever available; earlier phases judge nose heading.
+    """
+    if phase in {"FINAL", "SHORT_FINAL"} and track_error_deg is not None:
+        return track_error_deg, "ground_track"
+    return heading_error_deg, "heading"
+
+
+def effective_lateral_m(
+    *,
+    gate_id: str | None,
+    lateral_m: float | None,
+    rollout_lateral_m: float | None,
+) -> tuple[float | None, str]:
+    """Return the signed centerline offset judged by the stabilized gate and its source."""
+    if gate_id == "turn_300_to_500_ft" and rollout_lateral_m is not None:
+        return rollout_lateral_m, "predicted_rollout"
+    return lateral_m, "instantaneous"
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,12 +12,14 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 from .config import RuntimeConfig, runtime_config_from_environment
+from .mission_director import FullFlightPlan
 from .models import FlightDirective
 from .overlay_process import OverlaySupervisor, overlay_autostart_enabled
 from .practice import PracticeClient
 from .refueling_calibration import load_contact_calibration
 from .session import ARM_CONFIRMATION, FlightSession, FlightSessionError
 from .tanker_directory import latest_tanker_directory, newest_dcs_log
+from .taxi import latest_airfield_surface
 
 INSTRUCTIONS = (
     "Controls only a virtual F-16 in an offline DCS practice mission. Always call "
@@ -436,6 +438,145 @@ def cancel_tanker_rendezvous() -> dict[str, Any]:
 def cancel_refueling_profile(reason: str = "Codex cancelled refueling") -> dict[str, Any]:
     """Disarm and close the experimental refueling profile; never arm another mode."""
     return _require_session().cancel_refueling_profile(reason)
+
+
+@server.tool(
+    title="Get airfield pavement and taxi surface status",
+    annotations=ToolAnnotations(
+        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+    ),
+)
+def get_airfield_surface_status(airbase: str = "", log_path: str = "") -> dict[str, Any]:
+    """Read the newest on-ground airfield pavement, parking, and obstacle scan.
+
+    Read-only. Requires Mission Hook v8 and an occupied aircraft on the ground.
+    """
+    path = Path(log_path) if log_path else newest_dcs_log()
+    if path is None or not path.is_file():
+        return {"available": False, "reason": "no DCS log found; supply log_path"}
+    surface = latest_airfield_surface(path, airbase=airbase)
+    if surface is None:
+        return {
+            "available": False,
+            "log_path": str(path),
+            "reason": (
+                "no airfield surface scan logged yet; "
+                "install Mission Hook v8 while on the ground"
+            ),
+        }
+    return {"available": True, "log_path": str(path), **surface.summary()}
+
+
+@server.tool(
+    title="Prepare universal gate-to-gate flight mission",
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False,
+    ),
+)
+def prepare_universal_mission(
+    departure_airbase: str = "",
+    departure_runway: str = "",
+    tanker_id: str = "",
+    destination_airbase: str = "",
+    destination_runway: str = "",
+    traffic_side: str = "auto",
+    cruise_altitude_ft: float = 18_000.0,
+    cruise_airspeed_kts: float = 340.0,
+    target_fuel_fraction: float = 0.95,
+    skip_cold_start: bool = False,
+    skip_taxi: bool = False,
+    skip_takeoff: bool = False,
+    skip_landing: bool = False,
+    log_path: str = "",
+    contact_calibration: str = "",
+) -> dict[str, Any]:
+    """Prepare (disarmed) a universal start -> taxi -> takeoff -> nav -> refuel -> land mission.
+
+    Works from any parking spot on any DCS map without pre-reading a .miz file.
+    Call fly_universal_mission or arm_flight_control with 'ARM DCS AI PILOT' to execute.
+    """
+    contact_m = None
+    if contact_calibration:
+        contact_m, _ = load_contact_calibration(
+            Path(contact_calibration), tanker_id=tanker_id or None
+        )
+    plan = FullFlightPlan(
+        departure_airbase=departure_airbase,
+        departure_runway=departure_runway,
+        tanker_id=tanker_id,
+        destination_airbase=destination_airbase,
+        destination_runway=destination_runway,
+        traffic_side=traffic_side,
+        cruise_altitude_ft=cruise_altitude_ft,
+        cruise_airspeed_kts=cruise_airspeed_kts,
+        target_fuel_fraction=target_fuel_fraction,
+        skip_cold_start=skip_cold_start,
+        skip_taxi=skip_taxi,
+        skip_takeoff=skip_takeoff,
+        skip_landing=skip_landing,
+        contact_m=contact_m,
+    )
+    return _require_session().prepare_universal_mission(plan, log_path=log_path)
+
+
+@server.tool(
+    title="Fly universal gate-to-gate mission",
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False,
+    ),
+)
+def fly_universal_mission(
+    confirmation: str,
+    departure_airbase: str = "",
+    departure_runway: str = "",
+    tanker_id: str = "",
+    destination_airbase: str = "",
+    destination_runway: str = "",
+    traffic_side: str = "auto",
+    cruise_altitude_ft: float = 18_000.0,
+    cruise_airspeed_kts: float = 340.0,
+    target_fuel_fraction: float = 0.95,
+    skip_cold_start: bool = False,
+    skip_taxi: bool = False,
+    skip_takeoff: bool = False,
+    skip_landing: bool = False,
+    log_path: str = "",
+    contact_calibration: str = "",
+) -> dict[str, Any]:
+    """Prepare and arm a universal gate-to-gate mission (requires 'ARM DCS AI PILOT')."""
+    contact_m = None
+    if contact_calibration:
+        contact_m, _ = load_contact_calibration(
+            Path(contact_calibration), tanker_id=tanker_id or None
+        )
+    plan = FullFlightPlan(
+        departure_airbase=departure_airbase,
+        departure_runway=departure_runway,
+        tanker_id=tanker_id,
+        destination_airbase=destination_airbase,
+        destination_runway=destination_runway,
+        traffic_side=traffic_side,
+        cruise_altitude_ft=cruise_altitude_ft,
+        cruise_airspeed_kts=cruise_airspeed_kts,
+        target_fuel_fraction=target_fuel_fraction,
+        skip_cold_start=skip_cold_start,
+        skip_taxi=skip_taxi,
+        skip_takeoff=skip_takeoff,
+        skip_landing=skip_landing,
+        contact_m=contact_m,
+    )
+    return _require_session().fly_universal_mission(confirmation, plan, log_path=log_path)
+
+
+@server.tool(
+    title="Cancel universal flight mission",
+    annotations=ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False,
+    ),
+)
+def cancel_universal_mission(reason: str = "Codex cancelled universal mission") -> dict[str, Any]:
+    """Disarm and cancel any prepared or running universal gate-to-gate mission."""
+    return _require_session().cancel_universal_mission(reason)
 
 
 @server.tool(

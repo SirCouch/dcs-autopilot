@@ -182,21 +182,32 @@ class RendezvousGuide:
             self._behind_m = config.trail_behind_m
             self._set("INTERCEPT", "fell back beyond 6 NM; intercept again")
         if (self.stage == "CONVERSION" and abs(along) < 300 and abs(lateral) < 300
-                and abs(height_error) < 46 and abs(closure) < 5 and aligned):
-            self._set("TRAIL", "in trail 1 NM behind; waiting for a straight tanker leg")
+                and abs(height_error) < 46 and abs(closure) < 10 and aligned):
+            self._set("TRAIL", "in trail behind tanker; waiting for a straight tanker leg")
         turning = self._straight_since is None
         if self.stage in {"APPROACH", "COMPLETE"} and turning:
             self._behind_m = config.trail_behind_m
             self._set("TRAIL", "tanker turning; back to trail")
         if self.stage == "TRAIL" and straight_for >= config.straight_dwell_s:
             self._set("APPROACH", "straight tanker leg; slow approach to observation")
+        approach_ff = 0.0
         if self.stage == "APPROACH":
-            # The speed loop lags the moving aim by about closure/gain (250 m at
-            # 5 m/s), so the along gate sits beyond that to keep the aim moving.
-            following = abs(lateral) < 50 and abs(height_error) < 20 and abs(along) < 300
-            if following:
+            remaining_m = max(0.0, self._behind_m - config.observation_behind_m)
+            approach_rate = (
+                min(config.approach_closure_mps, max(3.0, remaining_m * 0.045))
+                if remaining_m > 0.0
+                else 0.0
+            )
+            # Velocity feedforward tracks the moving aim cleanly while tapering
+            # smoothly down to zero as _behind_m reaches observation_behind_m.
+            lat_gate = 120.0 if self._behind_m > 600.0 else 60.0
+            following = abs(lateral) < lat_gate and abs(height_error) < 35 and abs(along) < 350
+            if following and approach_rate > 0.0:
                 self._behind_m = max(config.observation_behind_m,
-                                     self._behind_m - config.approach_closure_mps * dt)
+                                     self._behind_m - approach_rate * dt)
+                # Taper feedforward smoothly to zero over the final ~150 m so the
+                # jet settles right at observation_behind_m without overshooting.
+                approach_ff = min(approach_rate, remaining_m * 0.025)
             if (self._behind_m <= config.observation_behind_m and abs(along) < 40
                     and abs(lateral) < 30 and abs(height_error) < 15 and abs(closure) < 2):
                 self._set("COMPLETE", "at the observation point; prepare and arm refueling")
@@ -207,10 +218,23 @@ class RendezvousGuide:
             heading = intercept_heading_rad((dx, dz), (vx, vz), speed)
         else:
             limit = {"CONVERSION": config.conversion_closure_mps,
-                     "TRAIL": config.approach_closure_mps,
+                     "TRAIL": config.conversion_closure_mps,
                      "APPROACH": config.approach_closure_mps,
                      "COMPLETE": 2.0}[self.stage]
-            speed = tanker_speed + clamp(along * config.along_speed_gain, -limit, limit)
+            heading_err = abs(wrap_radians(own_heading - track))
+            if self.stage == "CONVERSION" and heading_err > math.radians(45.0):
+                # Slow down during large stern-conversion turns to tighten turn radius
+                # instead of accelerating past the trail point.
+                raw_delta = along * config.along_speed_gain * max(0.0, math.cos(heading_err))
+                if heading_err > math.radians(75.0):
+                    raw_delta = min(raw_delta, -10.0)
+            else:
+                raw_delta = along * config.along_speed_gain
+            speed = tanker_speed + clamp(
+                approach_ff + raw_delta,
+                -limit,
+                max(limit, approach_ff + 4.0),
+            )
             offset = clamp(lateral / NM_M * config.lateral_heading_gain_deg_per_nm,
                            -config.max_track_offset_deg, config.max_track_offset_deg)
             heading = track - math.radians(offset)

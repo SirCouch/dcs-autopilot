@@ -138,13 +138,17 @@ def select_runway(
     max_crosswind_kts: float = MAX_CROSSWIND_KTS,
     max_tailwind_kts: float = MAX_TAILWIND_KTS,
     weight_lb: float | None = None,
+    density_ratio: float | None = None,
+    atmosphere_scale: float = 1.0,
+    gust_kts: float = 0.0,
 ) -> tuple[RunwayCatalogEntry, str]:
     """Select a usable live runway anywhere in the catalogue, into wind when known.
 
-    With no airbase, the nearest airbase is used. Each landing direction must
-    be within the crosswind and tailwind limits, leave room to stop, and have
-    pattern-area terrain clearance on at least one side. Unusable runways are
-    refused with reasons, even when requested by name. Among usable
+    With no airbase, the nearest airbase with at least one usable runway is
+    used (skipping closer unsuitable strips). Each landing direction must be
+    within the crosswind and tailwind limits, leave room to stop, and have
+    pattern-area and arrival-corridor terrain clearance. Explicitly named
+    unusable runways or airbases are refused with reasons. Among usable
     directions, the most headwind wins; without wind data, the nearest
     threshold wins.
     """
@@ -208,30 +212,65 @@ def select_runway(
         names = ", ".join(sorted({entry.runway.airbase for entry in candidates}))
         raise ValueError(f"airbase {airbase!r} is ambiguous; use an exact name: {names}")
 
-    if not airbase.strip() and not designator.strip():
-        nearest = min(candidates, key=lambda entry: _threshold_distance(entry, north_m, east_m))
-        candidates = [
-            entry for entry in candidates
-            if entry.runway.airbase.casefold() == nearest.runway.airbase.casefold()
-        ]
+    def _partition_acceptable(
+        group: list[RunwayCatalogEntry],
+    ) -> tuple[list[RunwayCatalogEntry], list[str]]:
+        ok_entries: list[RunwayCatalogEntry] = []
+        reasons: list[str] = []
+        for entry in group:
+            reason = runway_rejection(
+                entry,
+                weight_lb=weight_lb,
+                max_crosswind_kts=max_crosswind_kts,
+                max_tailwind_kts=max_tailwind_kts,
+                density_ratio=density_ratio,
+                atmosphere_scale=atmosphere_scale,
+                gust_kts=gust_kts,
+            )
+            if reason is None:
+                ok_entries.append(entry)
+            else:
+                reasons.append(f"{entry.runway.designator}: {reason}")
+        return ok_entries, reasons
 
-    acceptable = []
-    rejections = []
-    for entry in candidates:
-        reason = runway_rejection(
-            entry,
-            weight_lb=weight_lb,
-            max_crosswind_kts=max_crosswind_kts,
-            max_tailwind_kts=max_tailwind_kts,
+    skipped_airbases: list[str] = []
+    if not airbase.strip() and not designator.strip():
+        grouped: dict[str, list[RunwayCatalogEntry]] = {}
+        for entry in candidates:
+            grouped.setdefault(entry.runway.airbase.casefold(), []).append(entry)
+        ordered_groups = sorted(
+            grouped.values(),
+            key=lambda group: (
+                min(_threshold_distance(entry, north_m, east_m) for entry in group),
+                group[0].runway.airbase.casefold(),
+            ),
         )
-        if reason is None:
-            acceptable.append(entry)
-        else:
-            rejections.append(f"{entry.runway.designator}: {reason}")
-    if not acceptable:
-        raise ValueError(
-            f"no usable runway at {candidates[0].runway.airbase} ({'; '.join(rejections)})"
-        )
+        acceptable: list[RunwayCatalogEntry] = []
+        first_airbase = ordered_groups[0][0].runway.airbase
+        first_rejections: list[str] = []
+        for index, group in enumerate(ordered_groups):
+            ok_entries, reasons = _partition_acceptable(group)
+            if index == 0:
+                first_rejections = reasons
+            if ok_entries:
+                acceptable = ok_entries
+                break
+            skipped_airbases.append(group[0].runway.airbase)
+        if not acceptable:
+            extra = (
+                f" (and {len(ordered_groups) - 1} other airbase(s))"
+                if len(ordered_groups) > 1
+                else ""
+            )
+            raise ValueError(
+                f"no usable runway at {first_airbase}{extra} ({'; '.join(first_rejections)})"
+            )
+    else:
+        acceptable, rejections = _partition_acceptable(candidates)
+        if not acceptable:
+            raise ValueError(
+                f"no usable runway at {candidates[0].runway.airbase} ({'; '.join(rejections)})"
+            )
     candidates = acceptable
     wind_known = all(entry.wind_components_kts() is not None for entry in candidates)
     if wind_known:
@@ -271,6 +310,9 @@ def select_runway(
         basis = "requested live DCS airbase"
     elif designator.strip():
         basis = "requested runway designator; nearest matching threshold"
+    elif skipped_airbases:
+        skipped = ", ".join(skipped_airbases[:4])
+        basis = f"nearest usable live DCS airbase (skipped closer unsuitable: {skipped})"
     else:
         basis = "nearest live DCS airbase"
     if wind_known:
@@ -347,6 +389,8 @@ class RunwayRecoveryExecutor:
         cruise_altitude_ft: float,
         runway_source: str,
         selection_basis: str,
+        arrival_terrain_m: float | None = None,
+        departure_terrain_m: float | None = None,
     ) -> None:
         if not math.isfinite(cruise_altitude_ft):
             raise ValueError("cruise altitude must be finite")
@@ -354,10 +398,24 @@ class RunwayRecoveryExecutor:
         self.traffic_side = traffic_side
         self.runway_source = runway_source
         self.selection_basis = selection_basis
-        self.landing = LandingProfileExecutor(runway, traffic_side=traffic_side)
+        self.arrival_terrain_m = (
+            arrival_terrain_m
+            if arrival_terrain_m is not None and math.isfinite(arrival_terrain_m)
+            else None
+        )
+        self.departure_terrain_m = (
+            departure_terrain_m
+            if departure_terrain_m is not None and math.isfinite(departure_terrain_m)
+            else None
+        )
+        self.landing = LandingProfileExecutor(
+            runway,
+            traffic_side=traffic_side,
+            departure_terrain_m=self.departure_terrain_m,
+        )
         navigation_safety = SafetyGate(
             TargetLimits(
-                min_altitude_ft=-100.0,
+                min_altitude_ft=min(-100.0, runway.threshold_y_m / FEET_TO_METERS - 100.0),
                 max_altitude_ft=50_000.0,
                 min_airspeed_kts=150.0,
                 max_airspeed_kts=600.0,
@@ -379,9 +437,9 @@ class RunwayRecoveryExecutor:
                 pitch_rate_damping=3.0,
                 throttle_trim=0.60,
                 throttle_speed_gain=0.015,
-                # Proportional-only, as live-flown, until learned trim is
-                # evaluated for recovery (planning/todo.md, phase 2).
-                throttle_speed_integral_gain=0.0,
+                # Bounded PI speed trim adapts across weights and field density
+                # altitudes (e.g. sea level vs. 6,000 ft Kerman/Kabul).
+                throttle_speed_integral_gain=0.002,
                 vertical_speed_integral_gain=0.0,
                 # At -1,960 fpm on startup, the old 0.8/s ramp reached
                 # useful lift only after sink crossed 2,360 fpm. Retain
@@ -389,6 +447,7 @@ class RunwayRecoveryExecutor:
                 pitch_slew_per_s=1.5,
                 roll_slew_per_s=0.55,
                 throttle_slew_per_s=0.4,
+                bank_pitch_feedforward=0.10,
             ),
             safety=navigation_safety,
         )
@@ -400,6 +459,8 @@ class RunwayRecoveryExecutor:
         )
         self._phase_tracker = F16LTPhaseTracker(runway)
         self._contact_detector = ExportContactDetector(runway)
+        self._reversal_stage = "NONE"
+        self._arrival_committed = False
         self._alignment_committed = False
         self._pattern_committed = False
         self._handed_off = False
@@ -431,6 +492,8 @@ class RunwayRecoveryExecutor:
         self.landing.reset()
         self._phase_tracker.reset()
         self._contact_detector = ExportContactDetector(self.runway)
+        self._reversal_stage = "NONE"
+        self._arrival_committed = False
         self._alignment_committed = False
         self._pattern_committed = False
         self._handed_off = False
@@ -470,6 +533,20 @@ class RunwayRecoveryExecutor:
 
     def _initial_point(self) -> tuple[float, float]:
         distance_m = INITIAL_POINT_NM * NM_M
+        return (
+            self.runway.threshold_x_m - math.cos(self.runway.heading_rad) * distance_m,
+            self.runway.threshold_z_m - math.sin(self.runway.heading_rad) * distance_m,
+        )
+
+    def _reversal_gate_point(self) -> tuple[float, float]:
+        """Extended-centerline turn-in point behind initial for opposite-end arrivals.
+
+        Flying out to 12.0 NM behind the threshold and turning strictly toward
+        the clear traffic side keeps the entire 180-degree reversal off the
+        non-traffic terrain and leaves ample room to intercept the 5-NM initial
+        without crossing the extended centerline at a steep angle.
+        """
+        distance_m = 14.0 * NM_M
         return (
             self.runway.threshold_x_m - math.cos(self.runway.heading_rad) * distance_m,
             self.runway.threshold_z_m - math.sin(self.runway.heading_rad) * distance_m,
@@ -540,9 +617,71 @@ class RunwayRecoveryExecutor:
         distance_m = math.hypot(delta_north, delta_east)
         distance_nm = distance_m / NM_M
         bearing = math.degrees(math.atan2(delta_east, delta_north)) % 360.0
+        bearing_to_runway_err = abs(angle_diff(bearing, self.runway.heading_deg))
+        heading_to_runway_err = (
+            abs(angle_diff(telemetry.heading_deg, self.runway.heading_deg))
+            if telemetry.heading_deg is not None
+            else bearing_to_runway_err
+        )
 
-        if distance_nm <= INITIAL_POINT_CAPTURE_RADIUS_NM:
+        # When arriving from the departure/opposite end of the runway, fly out
+        # to the extended-centerline reversal gate and turn strictly toward the
+        # clear traffic side before intercepting the 5-NM initial point.
+        course = bearing
+        max_bank = RECOVERY_MAX_BANK_DEG
+        in_reversal = False
+        if not self._alignment_committed:
+            if self._reversal_stage == "NONE" and bearing_to_runway_err > 95.0:
+                self._reversal_stage = "OUTBOUND"
+            if self._reversal_stage == "OUTBOUND":
+                gate_north, gate_east = self._reversal_gate_point()
+                gate_d_north = gate_north - telemetry.position_m.x
+                gate_d_east = gate_east - telemetry.position_m.z
+                gate_distance_nm = math.hypot(gate_d_north, gate_d_east) / NM_M
+                if (
+                    gate_distance_nm <= 1.2
+                    or (
+                        situation.geometry.along_m <= -13.5 * NM_M
+                        and abs(situation.geometry.lateral_m) <= 3.0 * NM_M
+                    )
+                ):
+                    self._reversal_stage = "TURN"
+                else:
+                    in_reversal = True
+                    course = math.degrees(math.atan2(gate_d_east, gate_d_north)) % 360.0
+            if self._reversal_stage == "TURN":
+                traffic_displacement_m = situation.geometry.lateral_m * self.landing.side
+                if heading_to_runway_err <= 95.0 and traffic_displacement_m >= 1.5 * NM_M:
+                    self._reversal_stage = "DONE"
+                else:
+                    in_reversal = True
+                    course = (self.runway.heading_deg + self.landing.side * 90.0) % 360.0
+                    max_bank = 30.0
+            elif self._reversal_stage == "DONE":
+                # 60-degree centerline intercept after completing the
+                # traffic-side reversal turn so the jet captures the extended
+                # centerline well ahead of the 5-NM initial without crossing
+                # perpendicular to the runway.
+                intercept = clamp(
+                    -situation.geometry.lateral_m * INITIAL_INTERCEPT_DEG_PER_M,
+                    -60.0,
+                    60.0,
+                )
+                course = (self.runway.heading_deg + intercept) % 360.0
+                max_bank = 30.0
+
+        ready_for_alignment = (
+            distance_nm <= INITIAL_POINT_CAPTURE_RADIUS_NM
+            or (
+                self._reversal_stage == "DONE"
+                and situation.geometry.along_m < 0.0
+                and abs(situation.geometry.lateral_m) <= 2.6 * NM_M
+            )
+        )
+        if not in_reversal and ready_for_alignment and heading_to_runway_err <= 95.0:
             self._alignment_committed = True
+        if distance_nm <= ARRIVAL_START_NM:
+            self._arrival_committed = True
         if self._alignment_committed:
             # The initial's intercept law; 12 degrees per nm was a 54-s
             # lateral time constant at 320 kt.
@@ -551,29 +690,41 @@ class RunwayRecoveryExecutor:
             )
             course = self.runway.heading_deg + intercept
             stage = "RUNWAY_ALIGNMENT"
-            max_bank = 20.0
+            max_bank = 30.0 if heading_to_runway_err > 18.0 else 20.0
         else:
-            course = bearing
             stage = (
                 "RECOVERY_ENROUTE"
-                if distance_nm > ARRIVAL_START_NM
+                if distance_nm > ARRIVAL_START_NM and not self._arrival_committed
                 else "RECOVERY_ARRIVAL"
             )
-            max_bank = RECOVERY_MAX_BANK_DEG
 
         pattern_altitude_ft = self.runway.pattern_altitude_ft_msl
         arrival_height_ft = (
             math.tan(math.radians(ARRIVAL_PATH_DEG)) * distance_m / FEET_TO_METERS
         )
+        arrival_floor_ft = pattern_altitude_ft
+        if self.arrival_terrain_m is not None:
+            arrival_floor_ft = max(
+                pattern_altitude_ft,
+                self.arrival_terrain_m / FEET_TO_METERS + 1_000.0,
+            )
         altitude_ft = (
             pattern_altitude_ft
             if self._alignment_committed
             else clamp(
-                pattern_altitude_ft + arrival_height_ft,
-                pattern_altitude_ft,
-                self.cruise_altitude_ft,
+                max(pattern_altitude_ft + arrival_height_ft, arrival_floor_ft),
+                arrival_floor_ft,
+                max(self.cruise_altitude_ft, arrival_floor_ft),
             )
         )
+        # Live radar-AGL terrain protection across all recovery stages: if the
+        # aircraft is passing over elevated terrain (e.g. valley foothills),
+        # keep a safe AGL buffer above the local ground without disturbing
+        # 1,500-ft pattern altitude over flat field terrain.
+        if telemetry.agl_m is not None:
+            local_ground_ft = (telemetry.position_m.y - telemetry.agl_m) / FEET_TO_METERS
+            agl_buffer_ft = 3_200.0 if stage == "RECOVERY_ENROUTE" else 1_200.0
+            altitude_ft = min(50_000.0, max(altitude_ft, local_ground_ft + agl_buffer_ft))
         # Crab into the measured wind so the ground track, not the nose,
         # follows the course; a 15-kt crosswind otherwise slid the jet 100 m
         # or more off the initial.
@@ -607,7 +758,8 @@ class RunwayRecoveryExecutor:
     ) -> RecoveryGuidance:
         landing = landing or self.landing.guidance(telemetry, mission)
         initial_north, initial_east = self._initial_point()
-        assert telemetry.position_m is not None
+        if telemetry.position_m is None:
+            raise ValueError("complete occupied-aircraft telemetry is required")
         delta_north = initial_north - telemetry.position_m.x
         delta_east = initial_east - telemetry.position_m.z
         return RecoveryGuidance(

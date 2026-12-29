@@ -40,10 +40,35 @@ HEADWIND_CREDIT = 0.5
 TAILWIND_PENALTY = 1.5
 MINIMUM_BRAKING_MPS2 = 1.0
 PATTERN_TERRAIN_CLEARANCE_FT = 1_000.0
+ARRIVAL_TERRAIN_CLEARANCE_FT = 500.0
+DEPARTURE_TERRAIN_CLEARANCE_FT = 1_000.0
+GUST_INCREMENT_FRACTION = 0.5
+MAX_GUST_INCREMENT_KTS = 10.0
 # Below this clearance difference neither side is preferred for terrain.
 TERRAIN_PREFERENCE_FT = 300.0
 PARALLEL_RUNWAY_MAX_ANGLE_DEG = 10.0
 PARALLEL_RUNWAY_MIN_OFFSET_M = 100.0
+
+
+def non_isa_density_scale(
+    ownship_altitude_m: float | None,
+    ownship_density_ratio: float | None,
+) -> float:
+    """Estimate the local non-ISA density ratio multiplier (actual / ISA).
+
+    In a hot or low-pressure atmosphere, sigma_actual(h) / sigma_isa(h) stays
+    nearly constant across altitude, so measurements at cruise altitude can
+    safely scale any runway's ISA field density ratio.
+    """
+    if (
+        ownship_altitude_m is None
+        or ownship_density_ratio is None
+        or not math.isfinite(ownship_altitude_m)
+        or not (0.2 < ownship_density_ratio < 1.5)
+    ):
+        return 1.0
+    isa_own = isa_density_ratio(ownship_altitude_m)
+    return clamp(ownship_density_ratio / isa_own, 0.75, 1.15)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +94,14 @@ class LandingDistance:
         }
 
 
-def landing_distance(entry: RunwayCatalogEntry, weight_lb: float | None = None) -> LandingDistance:
+def landing_distance(
+    entry: RunwayCatalogEntry,
+    weight_lb: float | None = None,
+    *,
+    density_ratio: float | None = None,
+    atmosphere_scale: float = 1.0,
+    gust_kts: float = 0.0,
+) -> LandingDistance:
     """Distance from the threshold this controller needs to stop."""
 
     runway = entry.runway
@@ -79,8 +111,19 @@ def landing_distance(entry: RunwayCatalogEntry, weight_lb: float | None = None) 
         LANDING_WEIGHT_MAXIMUM_LB,
     )
     cas_kts = on_speed_cas_kts(weight, TOUCHDOWN_TARGET_AOA_DEG)
-    assert cas_kts is not None
-    tas_mps = cas_kts / MPS_TO_KNOTS / math.sqrt(isa_density_ratio(runway.threshold_y_m))
+    if cas_kts is None:
+        raise ValueError(f"cannot compute on-speed CAS for weight {weight:.1f} lb")
+    gust_add_kts = clamp(
+        max(0.0, gust_kts) * GUST_INCREMENT_FRACTION,
+        0.0,
+        MAX_GUST_INCREMENT_KTS,
+    )
+    if density_ratio is not None and math.isfinite(density_ratio) and 0.2 < density_ratio < 1.5:
+        effective_sigma = clamp(density_ratio, 0.30, 1.30)
+    else:
+        scale = clamp(atmosphere_scale, 0.75, 1.15) if math.isfinite(atmosphere_scale) else 1.0
+        effective_sigma = clamp(isa_density_ratio(runway.threshold_y_m) * scale, 0.30, 1.30)
+    tas_mps = (cas_kts + gust_add_kts) / MPS_TO_KNOTS / math.sqrt(effective_sigma)
     wind = entry.wind_components_kts()
     headwind_kts = 0.0 if wind is None else wind[0]
     factored_kts = headwind_kts * (HEADWIND_CREDIT if headwind_kts > 0 else TAILWIND_PENALTY)
@@ -117,6 +160,24 @@ def pattern_clearance_ft(entry: RunwayCatalogEntry) -> dict[str, float | None]:
     }
 
 
+def arrival_clearance_ft(entry: RunwayCatalogEntry) -> float | None:
+    """Pattern/initial altitude above the highest sampled arrival-corridor terrain."""
+
+    if entry.terrain_arrival_m is None:
+        return None
+    pattern_m = entry.runway.threshold_y_m + PATTERN_ALTITUDE_AGL_FT * FEET_TO_METERS
+    return (pattern_m - entry.terrain_arrival_m) / FEET_TO_METERS
+
+
+def departure_clearance_ft(entry: RunwayCatalogEntry) -> float | None:
+    """Pattern altitude above the highest sampled departure/go-around terrain."""
+
+    if entry.terrain_departure_m is None:
+        return None
+    pattern_m = entry.runway.threshold_y_m + PATTERN_ALTITUDE_AGL_FT * FEET_TO_METERS
+    return (pattern_m - entry.terrain_departure_m) / FEET_TO_METERS
+
+
 def _side_clear(clearance: float | None) -> bool:
     # Unknown terrain (older hook, or no terrain API) does not block a side.
     return clearance is None or clearance >= PATTERN_TERRAIN_CLEARANCE_FT
@@ -128,6 +189,9 @@ def runway_rejection(
     weight_lb: float | None = None,
     max_crosswind_kts: float,
     max_tailwind_kts: float,
+    density_ratio: float | None = None,
+    atmosphere_scale: float = 1.0,
+    gust_kts: float = 0.0,
 ) -> str | None:
     """Why this landing direction cannot be flown, or None when it can."""
 
@@ -138,7 +202,13 @@ def runway_rejection(
             return f"crosswind {abs(crosswind):.0f} kt exceeds {max_crosswind_kts:.0f} kt"
         if -headwind > max_tailwind_kts:
             return f"tailwind {-headwind:.0f} kt exceeds {max_tailwind_kts:.0f} kt"
-    distance = landing_distance(entry, weight_lb)
+    distance = landing_distance(
+        entry,
+        weight_lb,
+        density_ratio=density_ratio,
+        atmosphere_scale=atmosphere_scale,
+        gust_kts=gust_kts,
+    )
     if not distance.suitable:
         assumed = " (assumed weight)" if distance.weight_assumed else ""
         return (
@@ -150,6 +220,12 @@ def runway_rejection(
         return (
             f"terrain within {PATTERN_TERRAIN_CLEARANCE_FT:.0f} ft of pattern altitude on both "
             f"sides (clearance {clearance['left']:.0f} / {clearance['right']:.0f} ft)"
+        )
+    arrival_clearance = arrival_clearance_ft(entry)
+    if arrival_clearance is not None and arrival_clearance < ARRIVAL_TERRAIN_CLEARANCE_FT:
+        return (
+            f"arrival corridor terrain within {ARRIVAL_TERRAIN_CLEARANCE_FT:.0f} ft of "
+            f"initial/pattern altitude (clearance {arrival_clearance:.0f} ft)"
         )
     return None
 

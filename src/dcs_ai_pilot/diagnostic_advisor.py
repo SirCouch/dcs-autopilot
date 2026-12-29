@@ -14,15 +14,17 @@ import copy
 import http.client
 import json
 import math
-import re
-import time
 import urllib.error
-import urllib.request
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from .typesafe_advisor import ENDPOINT, MODEL, AdvisorError, TypeSafeAdvisor
+from .typesafe_advisor import (
+    MODEL,
+    AdvisorError,
+    _TypeSafeTransport,
+    validate_jev_model,
+)
 
 DIMENSIONS = ("alignment", "energy", "descent")
 MAX_REQUEST_BYTES = 64_000
@@ -30,7 +32,6 @@ MAX_RESPONSE_BYTES = 512_000
 # Account for probabilities and the returned mean rounded to two decimal places.
 PROBABILITY_SUM_TOLERANCE = 0.015
 SCORE_MEAN_TOLERANCE = 0.025
-_MODEL_PIN = re.compile(r"jev-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 _LEVELS = ("0", "1", "2")
 _QUESTIONS = {
     "alignment_concern": {
@@ -127,8 +128,7 @@ def diagnostic_questions(dimensions: Iterable[str] | None = None) -> dict[str, A
 
 
 def _validate_model(model: Any) -> None:
-    if not isinstance(model, str) or _MODEL_PIN.fullmatch(model) is None:
-        raise AdvisorError("Pin an exact versioned Jev model for diagnostic evaluation")
+    validate_jev_model(model)
 
 
 def _number(value: Any, *, minimum: float, maximum: float, field: str) -> float:
@@ -222,8 +222,8 @@ def _reject_json_constant(_value: str) -> None:
     raise AdvisorError("TypeSafe returned invalid JSON")
 
 
-class DiagnosticAdvisor(TypeSafeAdvisor):
-    """Reuse credential lookup and redirect prevention, without changing forecasts."""
+class DiagnosticAdvisor:
+    """Compose the shared TypeSafe transport without violating TypeSafeAdvisor's LSP contract."""
 
     def __init__(
         self, *, api_key: str | None = None, model: str = MODEL, timeout_s: float = 5.0,
@@ -232,11 +232,17 @@ class DiagnosticAdvisor(TypeSafeAdvisor):
         timeout = _number(timeout_s, minimum=0, maximum=math.inf, field="timeout")
         if timeout == 0:
             raise AdvisorError("TypeSafe timeout must be positive and finite")
-        if api_key is not None and not isinstance(api_key, str):
-            raise AdvisorError("Set TYPESAFE_API_KEY securely in the environment")
-        super().__init__(api_key=api_key, model=model, timeout_s=timeout)
-        if any(not 33 <= ord(character) <= 126 for character in self._key):
-            raise AdvisorError("Set TYPESAFE_API_KEY securely in the environment")
+        self._transport = _TypeSafeTransport(api_key=api_key, model=model, timeout_s=timeout)
+        self.model = self._transport.model
+        self.timeout_s = self._transport.timeout_s
+
+    @property
+    def _opener(self) -> Any:
+        return self._transport.opener
+
+    @_opener.setter
+    def _opener(self, value: Any) -> None:
+        self._transport.opener = value
 
     def evaluate(self, state: dict[str, Any]) -> DiagnosticAdvice:
         if not isinstance(state, dict):
@@ -256,28 +262,20 @@ class DiagnosticAdvisor(TypeSafeAdvisor):
             raise AdvisorError("diagnostic state is not finite JSON") from None
         if len(payload) > MAX_REQUEST_BYTES:
             raise AdvisorError("diagnostic request exceeds its compact-state limit")
-        request = urllib.request.Request(
-            ENDPOINT, data=payload,
-            headers={"Authorization": f"Bearer {self._key}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        started = time.perf_counter()
         try:
-            with self._opener.open(request, timeout=self.timeout_s) as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                raise AdvisorError("TypeSafe response exceeds the response limit")
+            raw, latency_ms = self._transport.post_json(
+                payload, max_response_bytes=MAX_RESPONSE_BYTES,
+            )
             body = json.loads(raw, object_pairs_hook=_unique_object,
                               parse_constant=_reject_json_constant)
+        except AdvisorError:
+            raise
         except urllib.error.HTTPError as exc:
             raise AdvisorError(f"TypeSafe HTTP {exc.code}; no retry of stale telemetry") from None
         except (http.client.HTTPException, OSError, urllib.error.URLError) as exc:
             raise AdvisorError(f"TypeSafe request failed ({type(exc).__name__})") from None
-        except (UnicodeError, ValueError, RecursionError) as exc:
-            if isinstance(exc, AdvisorError):
-                raise exc from None
+        except (UnicodeError, ValueError, RecursionError):
             raise AdvisorError("TypeSafe returned invalid JSON") from None
         return parse_diagnostics(
-            body, model=self.model, dimensions=selected,
-            latency_ms=round((time.perf_counter() - started) * 1000, 3),
+            body, model=self.model, dimensions=selected, latency_ms=latency_ms,
         )

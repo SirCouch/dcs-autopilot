@@ -1,0 +1,7 @@
+[mcp_servers.flight]
+command = "uv"
+args = [
+    "run",
+    "--frozen",
+    "dcs-ai-pilot-mcp",
+]
