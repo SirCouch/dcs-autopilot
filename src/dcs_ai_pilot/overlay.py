@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 import socket
 import time
-import tkinter as tk
 from typing import Any
+
+try:
+    import tkinter as tk
+except ModuleNotFoundError:  # pragma: no cover - headless Python without Tk
+    tk = None  # type: ignore[assignment]
 
 from .authority import AuthorityPacketError, finite_number, parse_authority_packet
 
@@ -94,6 +98,8 @@ def render_overlay(
 
 class AuthorityOverlay:
     def __init__(self, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT) -> None:
+        if tk is None:
+            raise RuntimeError("tkinter is required to display the authority overlay")
         self.root = tk.Tk()
         self.root.title("DCS AI Pilot Authority")
         self.root.configure(bg="#0b0f14")
@@ -209,9 +215,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = parser.parse_args(argv)
+    tcl_errors: tuple[type[BaseException], ...] = (
+        (OSError, RuntimeError) if tk is None else (OSError, RuntimeError, tk.TclError)
+    )
     try:
         AuthorityOverlay(host=args.host, port=args.port).run()
-    except (OSError, tk.TclError) as exc:
+    except tcl_errors as exc:
         parser.error(str(exc))
     return 0
 

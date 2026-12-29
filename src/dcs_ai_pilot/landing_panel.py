@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
-import tkinter as tk
-from tkinter import ttk
 from typing import Any
+
+try:
+    import tkinter as tk
+    from tkinter import ttk
+except ModuleNotFoundError:  # pragma: no cover - headless Python without Tk
+    tk = None  # type: ignore[assignment]
+    ttk = None  # type: ignore[assignment]
 
 from .config import runtime_config_from_environment
 from .session import ARM_CONFIRMATION, FlightSession, FlightSessionError
@@ -26,6 +31,8 @@ def landing_enabled(status: dict[str, Any], confirmation: str) -> bool:
 
 class LandingPanel:
     def __init__(self, session: FlightSession | None = None) -> None:
+        if tk is None or ttk is None:
+            raise RuntimeError("tkinter is required to open the landing panel")
         self.session = session or FlightSession(config=runtime_config_from_environment())
         self.root = tk.Tk()
         self.root.title("DCS AI Pilot — Airport landing")
@@ -181,9 +188,14 @@ class LandingPanel:
 
 
 def main() -> int:
+    panel_errors: tuple[type[BaseException], ...] = (
+        (OSError, ValueError, RuntimeError)
+        if tk is None
+        else (OSError, ValueError, RuntimeError, tk.TclError)
+    )
     try:
         LandingPanel().run()
-    except (OSError, ValueError, tk.TclError) as exc:
+    except panel_errors as exc:
         print(f"Cannot open the landing panel: {exc}")
         return 1
     return 0
