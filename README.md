@@ -1,7 +1,8 @@
 # DCS AI Pilot
 
-DCS AI Pilot is a standalone Codex plugin and guarded bridge that lets Codex
-direct an aircraft while deterministic local code flies it in DCS World. The
+DCS AI Pilot is a standalone MCP server and guarded bridge that lets any
+MCP-compatible LLM or coding harness direct an aircraft while deterministic
+local code flies it in DCS World. The
 normal mode targets stable airborne F-16C cruise. The airport landing action
 selects exact live DCS runway geometry on the current terrain, flies to a stabilized
 overhead initial, and then uses the phase sequence and grading targets extracted
@@ -16,17 +17,17 @@ use the same guarded session; preparation and shadow mode do not apply controls.
 ## Design
 
 ```text
-operator objective --> Codex --> MCP tools --> bounded flight/profile command
-                                                     |
-                                                     v
-DCS -- UDP telemetry + exact external-hook log relay --> deterministic controller
- ^                                                                        |
- +---------------- localhost UDP <-- expiring command <-- safety gate -----+
+operator objective --> LLM / coding harness --> MCP tools --> bounded flight/profile command
+                                                                            |
+                                                                            v
+DCS -- UDP telemetry + exact external-hook log relay ---------> deterministic controller
+ ^                                                                                 |
+ +---------------- localhost UDP <-- expiring command <-- safety gate -------------+
                                       |
                                       +--> topmost DCS-ACK proof overlay
 ```
 
-Codex never receives a raw-axis or cockpit-command tool. It can inspect flight
+The LLM never receives a raw-axis or cockpit-command tool. It can inspect flight
 status; choose a true heading, MSL altitude, and indicated airspeed inside fixed
 bounds; hold the current flight state; arm; or disarm. Python turns those
 targets into pitch, roll, rudder, and throttle. The landing profile can also
@@ -41,7 +42,8 @@ control needs a predictable update every simulation frame.
 - Airborne F-16C-first control, with aircraft-neutral telemetry and protocol
 - Heading, altitude, and airspeed capture
 - Offline point-mass simulator for safe controller development
-- Bundled Codex plugin with status, directive, hold, arm, and disarm tools
+- Standard stdio MCP server with status, directive, hold, arm, and disarm tools
+  for any MCP-compatible LLM or coding harness
 - Persistent MCP flight session that keeps the 20 Hz loop alive between calls
 - Local airport/runway selector and a single `land_at_airport` MCP action
 - Bundled decoded Persian Gulf map with 30 named airfields, exact DCS-local
@@ -71,10 +73,11 @@ is an F-16 overhead-pattern controller, not a general DCS autoland.
 Weapons, targeting, countermeasures, and multiplayer automation are explicitly
 out of scope.
 
-## Can Codex actually fly it?
+## Can an LLM actually fly it?
 
-Yes—after the DCS export bridge and plugin are installed, a new Codex thread
-can control stable airborne F-16 cruise through these tools:
+Yes—after the DCS export bridge and MCP server are configured, any
+MCP-compatible LLM or coding harness session can control stable airborne F-16
+cruise through these tools:
 
 | Tool | Effect |
 |---|---|
@@ -90,7 +93,7 @@ can control stable airborne F-16 cruise through these tools:
 | `arm_flight_control` | Apply axes only after explicit user confirmation and envelope checks |
 | `disarm_flight_control` | Immediately stop applying axes and latch disarmed |
 
-The MCP process owns the sockets and runs the controller continuously; Codex
+The MCP process owns the sockets and runs the controller continuously; the LLM
 does not need to issue a tool call every frame. Normal arming is allowed only
 with fresh F-16 telemetry at or above 1,000 m AGL and 160 kt, within 35 degrees
 of level bank and between -15 and +20 degrees pitch. The prepared trainer
@@ -102,9 +105,9 @@ aircraft change, DCS time reset, envelope excursion, or controller/socket fault
 latches the session disarmed. It will not re-arm itself.
 
 Start DCS in a safe, already-airborne single-player F-16 mission, then ask
-Codex: `Show me the current DCS flight status.` Review the status before setting
-a directive. Codex must not arm until you personally send the exact phrase
-`ARM DCS AI PILOT`.
+your assistant: `Show me the current DCS flight status.` Review the status before
+setting a directive. The assistant must not arm until you personally send the
+exact phrase `ARM DCS AI PILOT`.
 
 ## 1. Run without DCS
 
@@ -178,7 +181,7 @@ Restart DCS after installing or updating either Lua file.
 
 ### Iterate without manually resetting each attempt
 
-The practice hook lets Codex restore the current offline mission's starting
+The practice hook lets an LLM or coding harness restore the current offline mission's starting
 conditions and leave it paused while revising the Python controller. Install it
 once into the DCS profile you use; for an existing bridge installation:
 
@@ -431,32 +434,38 @@ the trainer phase, live/target flight state, applied axes, session suffix, and
 DCS command sequence. Drag it with the left mouse button; press `Esc` or
 right-click to close it.
 
-## 4. Enable the Codex MCP tools
+## 4. Enable the MCP tools
 
-For a local checkout, register the already-built virtual-environment launcher
-directly with Codex. This gives the desktop app, CLI, and IDE extension the same
-stdio MCP configuration:
+DCS AI Pilot exposes a standard stdio MCP server (`dcs-ai-pilot-mcp`) that works
+with any MCP-compatible LLM client or coding harness (such as Claude Code,
+Cursor, VS Code, Windsurf, or CLI agents).
+
+The repository root already includes a ready-to-use `.mcp.json` configuration
+using `uv`:
+
+```json
+{
+  "mcpServers": {
+    "flight": {
+      "command": "uv",
+      "args": ["run", "--frozen", "dcs-ai-pilot-mcp"]
+    }
+  }
+}
+```
+
+Alternatively, after syncing the local environment, register the built
+virtual-environment launcher directly with your MCP client or coding harness:
 
 ```powershell
 uv sync
 $pilotMcp = Join-Path (Resolve-Path .).Path ".venv\Scripts\dcs-ai-pilot-mcp.exe"
-codex mcp add dcs-ai-pilot -- $pilotMcp
-codex mcp list
 ```
 
-Codex CLI `0.147.0` can retain a removed defer-all-tools flag while its tool
-search function is unavailable. Disable that stale compatibility flag if this
-version does not expose the DCS tools:
-
-```powershell
-codex features disable tool_search_always_defer_mcp_tools
-```
-
-Restart the Codex desktop app and open a new thread, then ask for the current
-DCS flight status. The repository also contains plugin packaging manifests,
-but do not install the plugin and direct MCP registration simultaneously: each
-would launch a server competing for telemetry port `34390`. The MCP session and
-standalone CLI likewise cannot run at the same time.
+Reload or restart your MCP client, open a new session, and ask for the current
+DCS flight status. Do not register multiple DCS AI Pilot MCP server entries
+simultaneously, and do not run the MCP server and standalone CLI at the same
+time: each would launch a process competing for telemetry port `34390`.
 
 ## 5. Land at an airport
 
@@ -477,7 +486,7 @@ the panel releases control. A fault consumes the authorization; another landing
 requires the phrase again.
 
 The panel owns the flight session. Close another running AI Pilot CLI or MCP
-session before using it. Through Codex, `land_at_airport` performs the same
+session before using it. Through MCP, `land_at_airport` performs the same
 action using the same phrase. `prepare_overhead_recovery` remains available
 for inspecting the proposed recovery while disarmed.
 
@@ -608,7 +617,7 @@ all other airborne phases retain the 2,360-fpm limit.
 
 Load a normal, unmodified single-player mission on the desired terrain and occupy an
 airborne F-16 slot. No `-grading-overlay.miz` copy and no change to the active
-mission are required. Ask Codex to show status, then prepare an overhead
+mission are required. Ask your assistant to show status, then prepare an overhead
 recovery for the desired nearby airport/runway. If the normal unmodified
 `../context/93rd-F16-LT-PG.miz` is loaded, the hook also adopts its live trainer
 phase and selected runway automatically; `prepare_93rd_landing_profile` remains

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "dcs-ai-pilot"
 version = "0.3.0"
-description = "Guarded Codex-directed flight control for DCS World"
+description = "Guarded LLM-directed flight control for DCS World via MCP"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

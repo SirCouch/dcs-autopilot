@@ -1,7 +1,7 @@
 # Security and safety
 
 - The DCS bridge binds both UDP sockets to `127.0.0.1` only.
-- Live control is disarmed by default. The CLI requires `--arm`; the Codex tool
+- Live control is disarmed by default. The CLI requires `--arm`; the MCP tool
   requires the user's exact `ARM DCS AI PILOT` confirmation phrase plus fresh
   F-16 telemetry in the documented airborne envelope.
 - Commands carry a random process session, monotonic sequence, and 0.25-second
@@ -11,7 +11,7 @@
   profile state machine.
 - The installer changes only its marked `Export.lua` loader and recognized
   exporter/mission-hook files, backing up `Export.lua` first.
-- The persistent Codex session latches back to disarmed on stale telemetry,
+- The persistent MCP session latches back to disarmed on stale telemetry,
   aircraft changes, DCS model-time resets, or socket/controller errors. It
   never automatically re-arms after a fault.
 - The authority overlay claims active control only when telemetry contains a
